@@ -71,7 +71,23 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(command[command.index("-g") + 1], "120")
         self.assertTrue(command[-1].endswith("pipe:1"))
         self.assertNotIn("aac", command)
-        self.assertIn("aac", recording_command("front", recording_selection(), True))
+        with patch.dict("os.environ", {"HOMEKIT_AAC_ENCODER": "aac"}):
+            self.assertIn("aac", recording_command("front", recording_selection(), True))
+        with patch.dict("os.environ", {"HOMEKIT_AAC_ENCODER": "libfdk_aac"}):
+            self.assertIn("libfdk_aac", recording_command("front", recording_selection(), True, copy_video=True))
+            self.assertNotIn("libfdk_aac", recording_command(None, recording_selection(), True))
+
+    @patch.dict("os.environ", {"HOMEKIT_H264_HW_DECODE": "auto"})
+    def test_pi4_decoder_uses_source_format_and_skips_passthrough(self):
+        h264 = (b"avc1", 1920, 1080)
+        for source, options, expected in (
+            (h264, {}, True), ((b"avc1", 2560, 1440), {}, False),
+            ((b"hvc1", 1280, 720), {}, False), (None, {}, False),
+            (h264, {"copy_video": True}, False), (h264, {"remux_hevc": True}, False),
+        ):
+            with self.subTest(source=source, options=options):
+                cmd = recording_command(None, recording_selection(), False, source_video=source, **options)
+                self.assertEqual("h264_v4l2m2m" in cmd[:cmd.index("-i")], expected)
 
     def test_pi4_copy_codec_fps_and_rtsp_port_options(self):
         copy_cmd = recording_command("front", recording_selection(), False, copy_video=True)

@@ -86,14 +86,26 @@ def mediamtx_rtsp_port():
     return 8554
 
 
-def rtsp_input(uri):
+def decoder_options(source_video):
+    mode = os.getenv("HOMEKIT_H264_HW_DECODE", "0").lower()
+    if mode not in ("auto", "1"):
+        return []
+    if source_video is None:
+        eligible = mode == "1"
+    else:
+        codec, width, height = source_video
+        eligible = codec == b"avc1" and 0 < width <= 1920 and 0 < height <= 1080
+    return ["-c:v", "h264_v4l2m2m"] if eligible else []
+
+
+def rtsp_input(uri, decoder=()):
     override = (os.getenv("HOMEKIT_RTSP_PORT") or "").strip()
     port = int(override) if override.isdigit() and 1 <= int(override) <= 65535 else mediamtx_rtsp_port()
     return [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
         "-flags", "+low_delay",
         "-rtsp_transport", "tcp", "-timeout", "35000000",
-        "-i", f"rtsp://127.0.0.1:{port}/{quote(uri, safe='')}",
+        *decoder, "-i", f"rtsp://127.0.0.1:{port}/{quote(uri, safe='')}",
     ]
 
 
@@ -145,7 +157,7 @@ def rtp_output(config, media, mtu, local_port):
     ]
 
 
-def live_command(uri, config, audio, video_codec="libx264", threads=2):
+def live_command(uri, config, audio, video_codec="libx264", threads=2, source_video=None):
     size = tuple(config[key] for key in ("width", "height", "fps"))
     if (size[0], size[1]) not in RESOLUTION_SIZES or not 1 <= size[2] <= 30:
         raise ValueError("Unsupported HomeKit resolution")
@@ -153,7 +165,7 @@ def live_command(uri, config, audio, video_codec="libx264", threads=2):
     level = LEVELS[config["v_level"][0]]
     bitrate = max(64, min(config["v_max_bitrate"], 6000))
     mtu = max(256, min(int.from_bytes(config.get("v_max_mtu") or b"", "little") or 1200, 1378))
-    command = rtsp_input(uri) + ["-filter_threads", str(threads)]
+    command = rtsp_input(uri, decoder_options(source_video)) + ["-filter_threads", str(threads)]
     send_audio = audio and config.get("a_codec") == b"\x03"
     command += video_options(size, profile, level, bitrate, size[2] * 2, codec=video_codec, threads=threads)
     command += ["-an", "-sn", "-dn"] + rtp_output(config, "v", mtu, config["local_video_port"])
@@ -169,7 +181,7 @@ def live_command(uri, config, audio, video_codec="libx264", threads=2):
     return command
 
 
-def recording_command(uri, config, audio, copy_video=False, video_codec="libx264", threads=2, remux_hevc=False):
+def recording_command(uri, config, audio, copy_video=False, video_codec="libx264", threads=2, remux_hevc=False, source_video=None):
     """Read RTSP for buffering, or the buffered fMP4 on stdin when uri is None."""
     video = config.video
     attributes = video.attributes[0]
@@ -181,13 +193,14 @@ def recording_command(uri, config, audio, copy_video=False, video_codec="libx264
     containers = getattr(config.recording, "media_containers", None) or ()
     fragment_ms = containers[0].fragment_length_ms if containers else FRAGMENT_SECONDS * 1000
     fragment_seconds = max(1, min(round(fragment_ms / 1000), 10))
+    decoder = [] if copy_video or remux_hevc else decoder_options(source_video)
     if uri is None:
         command = [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
-            "-threads", str(threads), "-f", "mp4", "-i", "pipe:0",
+            "-threads", str(threads), "-f", "mp4", *decoder, "-i", "pipe:0",
         ]
     else:
-        command = rtsp_input(uri)
+        command = rtsp_input(uri, decoder)
     if copy_video or remux_hevc:
         command += ["-map", "0:v:0", "-c:v", "copy"]
         if remux_hevc:
@@ -205,7 +218,8 @@ def recording_command(uri, config, audio, copy_video=False, video_codec="libx264
         if config.audio.codec_type != 0 or config.audio.sample_rate != 3:
             raise ValueError("Unsupported HomeKit recording audio configuration")
         audio_bitrate = max(16, min(config.audio.max_audio_bitrate_kbps or 64, 128))
-        command += ["-map", "0:a:0?", "-c:a", "aac", "-ac", "1", "-ar", "32000", "-b:a", f"{audio_bitrate}k"]
+        encoder = "libfdk_aac" if os.getenv("HOMEKIT_AAC_ENCODER") == "libfdk_aac" else "aac"
+        command += ["-map", "0:a:0?", "-c:a", encoder, "-ac", "1", "-ar", "32000", "-b:a", f"{audio_bitrate}k"]
     else:
         command += ["-an"]
     return command + [

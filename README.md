@@ -76,9 +76,53 @@ The HomeKit Compose file defaults to `HOMEKIT_RECORDING_COPY=true`, `HOMEKIT_MAX
 
 This mode uses classic HomeKit Data Stream (HDS) recording. Apple Home negotiates up to 1080p. For its 1080p selection the experimental mode sends native-resolution clips, so acceptance depends on the hub. Live viewing still negotiates up to 1080p. After upgrading a hub, trigger motion, open the new clip in Apple Home, and check the dimensions of an exported clip. Set `HOMEKIT_RECORDING_COPY=true` to return to standard recording if clips fail to appear.
 
-Software encoding works without an encoder device. To try Pi 4 hardware encoding on a host with `/dev/video11`, add `-f docker-compose.homekit-pi4.yml` after the base HomeKit Compose file. Check both live viewing and recorded clip playback with the installed FFmpeg and kernel.
+### Raspberry Pi 4 hardware acceleration
+
+On a Pi 4 with the `bcm2835-codec` decoder (`/dev/video10`) and encoder (`/dev/video11`), set the following in the project `.env` so subsequent deployments keep using the Pi override:
+
+```dotenv
+COMPOSE_FILE=docker-compose.homekit.yml:docker-compose.homekit-pi4.yml
+```
+
+Run `docker compose up -d --build` from this checkout. The Pi override enables hardware H.264 encoding and sets `HOMEKIT_H264_HW_DECODE=auto`. For HomeKit live and recording transcodes, `auto` uses hardware decoding only when the recording prebuffer identifies an H.264 source no larger than 1920×1080. The **source** size matters, not the requested output size. Unknown inputs (including live streams without an active prebuffer), HEVC, and larger inputs use software decoding. Video copy and HEVC remux never decode.
+
+With recording audio enabled, the Pi override uses `libfdk_aac` for the continuous prebuffer. Video passthrough does not eliminate this audio work. If using a custom FFmpeg build without `libfdk_aac`, set `HOMEKIT_AAC_ENCODER=aac`.
+
+If **all** cameras supply compatible H.264 at 1080p or below, set `HOMEKIT_H264_HW_DECODE=1` to also accelerate unknown inputs. Set it to `0` to keep hardware encoding but disable hardware decoding. After changing the setting, run `docker compose up -d` and verify live viewing and recorded playback in Apple Home. The base Compose file alone requires no video devices.
 
 On Linux, allow LAN mDNS (UDP 5353), HAP TCP (one port per camera, starting at `51826`, configurable via `HOMEKIT_PORT`), and dynamically allocated SRTP UDP and recording TCP ports between the bridge and Apple devices. Do not forward these ports to the internet. The Compose stack reads go2rtc on loopback port `8556`. With bridge authentication enabled, go2rtc reads the local MediaMTX stream. With authentication disabled, it uses Wyze WebRTC signaling. Without the sidecar, leave `HOMEKIT_GO2RTC_API` and `HOMEKIT_RTSP_PORT` unset to read MediaMTX directly.
+
+## Testing and Raspberry Pi benchmarks
+
+From the repository root, with Python 3.12+, the packages from `app/requirements.txt`, and FFmpeg/ffprobe on `PATH`, run the offline suite:
+
+```bash
+PYTHONPATH=app python -m unittest discover -s test -v
+```
+
+The suite uses simulated camera/cloud/broker responses and local media fixtures; it does not require Wyze credentials. Media integration cases need FFmpeg with the H.264 and HEVC encoders. CI runs this suite separately from image publishing.
+
+To benchmark the installed bridge image on a **Pi 4**, run this during a quiet period. The disposable container has no network, credentials, camera footage, or writable host mounts. It shares the codec devices with live streams, so it can briefly compete for resources.
+
+```bash
+docker run --rm -i --network none --cpus 2 \
+  --device /dev/video10 --device /dev/video11 \
+  --entrypoint python wyze-bridge-homekit:local - \
+  --size 1280x720 --seconds 6 --runs 3 < test/benchmark_pi.py
+```
+
+Example: Raspberry Pi 4 Model B Rev 1.5, arm64, Homebridge FFmpeg 8.0. Median of three runs; CPU seconds are user + system time consumed by FFmpeg, **not** whole-host utilization. Video input was six seconds of synthetic 720p H.264 at 15 fps; transcodes scaled to 640×360. Audio input was 30 seconds of synthetic 8 kHz mono converted to 32 kHz AAC.
+
+| Pipeline | CPU seconds | Speed vs. real time |
+| --- | ---: | ---: |
+| Copy compressed video | 0.074 | 82.77× |
+| Software decode + software encode | 1.699 | 6.79× |
+| Software decode + Pi encode | 1.405 | 8.14× |
+| Pi decode + Pi encode | 3.943 | 2.85× |
+| Native AAC | 0.751 | 45.30× |
+| `libfdk_aac` | 0.407 | 92.38× |
+
+For this workload, prefer passthrough; when transcoding is required, software decode plus Pi encode used less CPU than forcing both hardware devices. `libfdk_aac` used about 46% less CPU than native AAC. Repeat on your own image and verify real camera playback: synthetic throughput does not establish RTSP compatibility, motion-event latency, or idle CPU savings.
 
 ## What's Changed in v2.10.3
 

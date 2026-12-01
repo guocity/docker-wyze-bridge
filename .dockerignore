@@ -5,4 +5,3 @@
 !docker/Dockerfile*
 **/__pycache__
 **/.DS_Store
-app/test_homekit.py

@@ -1,6 +1,9 @@
 services:
     wyze-bridge:
         devices:
+            - /dev/video10:/dev/video10
             - /dev/video11:/dev/video11
         environment:
+            HOMEKIT_H264_HW_DECODE: ${HOMEKIT_H264_HW_DECODE:-auto}
+            HOMEKIT_AAC_ENCODER: ${HOMEKIT_AAC_ENCODER:-libfdk_aac}
             HOMEKIT_VIDEO_CODEC: h264_v4l2m2m

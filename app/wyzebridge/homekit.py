@@ -173,6 +173,7 @@ class WyzeHomeKitCamera(Camera):
                 command = live_command(
                     self.stream.uri, config, self.stream.options.audio,
                     video_codec=self.video_codec, threads=self.ffmpeg_threads,
+                    source_video=recorded_video_format(self.initialization),
                 )
                 await self._stop_live(session_info)
                 process = await asyncio.create_subprocess_exec(*command, stdout=DEVNULL, stderr=DEVNULL)
@@ -454,7 +455,7 @@ class WyzeHomeKitCamera(Camera):
         audio = self.recording_audio_active and self.stream.options.audio
         command = recording_command(
             None, selection, audio, remux_hevc=remux_hevc, video_codec=self.video_codec,
-            threads=self.ffmpeg_threads,
+            threads=self.ffmpeg_threads, source_video=recorded_video_format(first.data),
         )
         process = await asyncio.create_subprocess_exec(*command, stdin=PIPE, stdout=PIPE, stderr=DEVNULL)
 
