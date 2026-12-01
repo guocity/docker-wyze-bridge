@@ -27,7 +27,7 @@ from zeroconf.asyncio import AsyncZeroconf
 
 from wyzebridge.homekit_hubs import HomeHubs
 from wyzebridge.homekit_media import (
-    FRAGMENT_SECONDS, VIDEO_CODECS, live_command, mediamtx_rtsp_port, recording_command, rtsp_input,
+    FRAGMENT_SECONDS, VIDEO_CODECS, clip_processes, live_command, mediamtx_rtsp_port, recording_command, rtsp_input,
     hevc_recording_packets, recorded_video_format, scale, stop_process, supported_resolutions,
 )
 
@@ -453,13 +453,13 @@ class WyzeHomeKitCamera(Camera):
 
     async def _encode_clip(self, source, first, selection, remux_hevc=False):
         audio = self.recording_audio_active and self.stream.options.audio
+        parse_h264 = self.video_codec == "h264_v4l2m2m" and not remux_hevc
         command = recording_command(
             None, selection, audio, remux_hevc=remux_hevc, video_codec=self.video_codec,
-            threads=self.ffmpeg_threads, source_video=recorded_video_format(first.data),
+            threads=self.ffmpeg_threads, source_video=recorded_video_format(first.data), mpegts_output=parse_h264,
         )
-        process = await asyncio.create_subprocess_exec(*command, stdin=PIPE, stdout=PIPE, stderr=DEVNULL)
 
-        async def feed():
+        async def feed(process):
             try:
                 process.stdin.write(first.data)
                 await process.stdin.drain()
@@ -471,20 +471,20 @@ class WyzeHomeKitCamera(Camera):
             finally:
                 process.stdin.close()
 
-        feeder = asyncio.create_task(feed())
-        try:
-            read_packets = hevc_recording_packets if remux_hevc else fmp4_recording_packets
-            async with aclosing(read_packets(process.stdout)) as packets:
-                async for packet in packets:
-                    if packet.is_last:
-                        await feeder
-                        if await process.wait():
-                            raise RuntimeError("HomeKit video encoder exited with an error")
-                    yield packet
-        finally:
-            feeder.cancel()
-            await asyncio.gather(feeder, return_exceptions=True)
-            await stop_process(process)
+        async with clip_processes(command, parse_h264, selection) as (encoder, output):
+            feeder = asyncio.create_task(feed(encoder))
+            try:
+                read_packets = hevc_recording_packets if remux_hevc else fmp4_recording_packets
+                async with aclosing(read_packets(output.stdout)) as packets:
+                    async for packet in packets:
+                        if packet.is_last:
+                            await feeder
+                            if await encoder.wait() or await output.wait():
+                                raise RuntimeError("HomeKit clip processing failed")
+                        yield packet
+            finally:
+                feeder.cancel()
+                await asyncio.gather(feeder, return_exceptions=True)
 
     async def _buffered_packets(self, stream_id):
         generation = self.recording_generation

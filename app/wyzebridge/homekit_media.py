@@ -3,7 +3,7 @@ import base64
 import ipaddress
 import os
 import struct
-from contextlib import suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from urllib.parse import quote
 
 from pyhap.hds_recording import RecordingPacket, _read_mp4_box
@@ -181,7 +181,20 @@ def live_command(uri, config, audio, video_codec="libx264", threads=2, source_vi
     return command
 
 
-def recording_command(uri, config, audio, copy_video=False, video_codec="libx264", threads=2, remux_hevc=False, source_video=None):
+def fragment_length_ms(config):
+    containers = config.recording.media_containers
+    return containers[0].fragment_length_ms if containers else FRAGMENT_SECONDS * 1000
+
+
+def fragmented_mp4_output(config):
+    return [
+        "-movflags", "+empty_moov+delay_moov+default_base_moof+frag_keyframe+skip_trailer",
+        "-min_frag_duration", str(fragment_length_ms(config) * 1000), "-flush_packets", "1", "-f", "mp4", "pipe:1",
+    ]
+
+
+def recording_command(uri, config, audio, copy_video=False, video_codec="libx264", threads=2,
+                      remux_hevc=False, source_video=None, mpegts_output=False):
     """Read RTSP for buffering, or the buffered fMP4 on stdin when uri is None."""
     video = config.video
     attributes = video.attributes[0]
@@ -190,9 +203,7 @@ def recording_command(uri, config, audio, copy_video=False, video_codec="libx264
         raise ValueError("Unsupported HomeKit recording video configuration")
     if not isinstance(video.profile, int) or not isinstance(video.level, int):
         raise ValueError("Expected a single HomeKit recording profile and level")
-    containers = getattr(config.recording, "media_containers", None) or ()
-    fragment_ms = containers[0].fragment_length_ms if containers else FRAGMENT_SECONDS * 1000
-    fragment_seconds = max(1, min(round(fragment_ms / 1000), 10))
+    fragment_seconds = max(1, min(round(fragment_length_ms(config) / 1000), 10))
     decoder = [] if copy_video or remux_hevc else decoder_options(source_video)
     if uri is None:
         command = [
@@ -222,10 +233,35 @@ def recording_command(uri, config, audio, copy_video=False, video_codec="libx264
         command += ["-map", "0:a:0?", "-c:a", encoder, "-ac", "1", "-ar", "32000", "-b:a", f"{audio_bitrate}k"]
     else:
         command += ["-an"]
-    return command + [
-        "-sn", "-dn", "-movflags", "+empty_moov+delay_moov+default_base_moof+frag_keyframe+skip_trailer",
-        "-min_frag_duration", str(fragment_ms * 1000), "-flush_packets", "1", "-f", "mp4", "pipe:1",
-    ]
+    command += ["-sn", "-dn"]
+    if mpegts_output:
+        return command + ["-muxdelay", "0", "-flush_packets", "1", "-f", "mpegts", "pipe:1"]
+    return command + fragmented_mp4_output(config)
+
+
+@asynccontextmanager
+async def clip_processes(command, parse_h264, config):
+    """Yield the input and output processes, reaping them even on partial startup."""
+    pipe = asyncio.subprocess.PIPE
+    quiet = asyncio.subprocess.DEVNULL
+    async with AsyncExitStack() as children:
+        if parse_h264:
+            # bcm2835 can emit SPS/PPS as a separate packet before the first picture.
+            # The MPEG-TS demuxer joins it to the IDR before MP4 sample boundaries are set.
+            remux = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "mpegts",
+                "-probesize", "262144", "-analyzeduration", "250000", "-i", "pipe:0",
+                "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-bsf:a", "aac_adtstoasc",
+            ] + fragmented_mp4_output(config)
+            read_fd, write_fd = os.pipe()
+            with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer:
+                output = await asyncio.create_subprocess_exec(*remux, stdin=reader, stdout=pipe, stderr=quiet)
+                children.push_async_callback(stop_process, output)
+                encoder = await asyncio.create_subprocess_exec(*command, stdin=pipe, stdout=writer, stderr=quiet)
+        else:
+            output = encoder = await asyncio.create_subprocess_exec(*command, stdin=pipe, stdout=pipe, stderr=quiet)
+        children.push_async_callback(stop_process, encoder)
+        yield encoder, output
 
 
 async def stop_process(process):

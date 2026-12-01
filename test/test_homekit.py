@@ -307,12 +307,18 @@ class AccessoryTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(decoded.returncode, 0, decoded.stderr)
 
+            # Exercise both Pi subprocesses with a portable encoder on CI.
+            camera.video_codec = "h264_v4l2m2m"
             # Simulate an HDS controller closing immediately after initialization.
             camera.motion = True
             spawn = asyncio.create_subprocess_exec
             processes = []
 
             async def capture(*args, **kwargs):
+                if "h264_v4l2m2m" in args:
+                    args = list(args)
+                    codec = args.index("h264_v4l2m2m")
+                    args[codec:codec + 1] = ["libx264", "-preset", "ultrafast", "-threads", "1"]
                 process = await spawn(*args, **kwargs)
                 processes.append(process)
                 return process
@@ -321,7 +327,8 @@ class AccessoryTests(unittest.IsolatedAsyncioTestCase):
                 clip = camera.handle_recording_stream(2)
                 await asyncio.wait_for(anext(clip), 10)
                 await asyncio.wait_for(clip.aclose(), 5)
-            self.assertIsNotNone(processes[0].returncode)
+            self.assertEqual(len(processes), 2)
+            self.assertTrue(all(process.returncode is not None for process in processes))
 
     async def test_homepod_discovery_updates_and_removal(self):
         hubs = HomeHubs()
@@ -360,7 +367,8 @@ class AccessoryTests(unittest.IsolatedAsyncioTestCase):
             for codec, width, height in (("libx264", 1920, 1080), ("libx264", 2560, 1440), ("libx265", 3840, 2160)):
                 with self.subTest(codec=codec):
                     cmd = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
-                           f"color=s={width}x{height}:r=15", "-frames:v", "4",
+                           f"color=s={width}x{height}:r=15",
+                           "-f", "lavfi", "-i", "sine=sample_rate=32000", "-t", "0.266667", "-c:a", "aac",
                            "-c:v", codec, "-preset", "ultrafast", "-threads", "1", "-g", "2"]
                     if codec == "libx265":
                         cmd += ["-x265-params", "pools=1:frame-threads=1:log-level=error"]
@@ -379,6 +387,7 @@ class AccessoryTests(unittest.IsolatedAsyncioTestCase):
                     for copy_mode, version, selected_width, expected in (
                         ("native", "27.2", 1920, (width, height)), ("native", "18.5", 1920, (1920, 1080)),
                         ("native", None, 1920, (1920, 1080)), ("native", "27.2", 640, (640, 360)),
+                        ("native", "26.6.1", 1920, (1920, 1080)),
                         ("true", "27.2", 1920, (1920, 1080)), (False, "27.2", 1920, (1920, 1080)),
                     ):
                         camera.copy_recording = copy_mode
@@ -394,7 +403,10 @@ class AccessoryTests(unittest.IsolatedAsyncioTestCase):
                             "stream=codec_name,codec_tag_string,width,height,nb_read_frames", "-of", "json", "pipe:0"],
                             input=data, capture_output=True, check=True,
                         )
-                        video = json.loads(probe.stdout)["streams"][0]
+                        self.assertEqual(probe.stderr, b"")
+                        video, audio = json.loads(probe.stdout)["streams"]
+                        self.assertEqual(audio["codec_name"], "aac")
+                        self.assertGreater(int(audio["nb_read_frames"]), 0)
                         self.assertEqual(int(video["nb_read_frames"]), 4)
                         self.assertEqual((video["width"], video["height"]), expected)
                         if expected == (width, height) and codec == "libx265":

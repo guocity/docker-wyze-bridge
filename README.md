@@ -84,7 +84,7 @@ On a Pi 4 with the `bcm2835-codec` decoder (`/dev/video10`) and encoder (`/dev/v
 COMPOSE_FILE=docker-compose.homekit.yml:docker-compose.homekit-pi4.yml
 ```
 
-Run `docker compose up -d --build` from this checkout. The Pi override enables hardware H.264 encoding and sets `HOMEKIT_H264_HW_DECODE=auto`. For HomeKit live and recording transcodes, `auto` uses hardware decoding only when the recording prebuffer identifies an H.264 source no larger than 1920×1080. The **source** size matters, not the requested output size. Unknown inputs (including live streams without an active prebuffer), HEVC, and larger inputs use software decoding. Video copy and HEVC remux never decode.
+Run `docker compose up -d --build` from this checkout. The Pi override uses software decoding and hardware H.264 encoding by default. This combination used less CPU in the Pi 4 benchmark below. To opt into hardware decoding, set `HOMEKIT_H264_HW_DECODE=auto`. For HomeKit live and recording transcodes, this uses hardware decoding only when the recording prebuffer identifies an H.264 source no larger than 1920×1080. The **source** size matters, not the requested output size. Unknown inputs (including live streams without an active prebuffer), HEVC, and larger inputs use software decoding. Video copy and HEVC remux never decode.
 
 With recording audio enabled, the Pi override uses `libfdk_aac` for the continuous prebuffer. Video passthrough does not eliminate this audio work. If using a custom FFmpeg build without `libfdk_aac`, set `HOMEKIT_AAC_ENCODER=aac`.
 

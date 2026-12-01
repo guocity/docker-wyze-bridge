@@ -10,7 +10,7 @@ ARG QSV
 ARG BUILD_DATE
 RUN if [ -n "$QSV" ]; then sed -i 's/^Components: main$/Components: main contrib non-free non-free-firmware/' /etc/apt/sources.list.d/debian.sources; fi \
     && apt-get update \
-    && apt-get install -y curl tar xz-utils gcc \
+    && apt-get install -y curl tar xz-utils \
     ${QSV:+i965-va-driver intel-media-va-driver-non-free libmfx1 libva-drm2 libx11-6 i965-va-driver-shaders} \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
