@@ -41,7 +41,7 @@ class WyzeBridge(Thread):
                     Path(config.TOKEN_PATH) / "homekit",
                     int(getenv("HOMEKIT_PORT", "51826")),
                     recording and config.MOTION,
-                    copy_recording=env_bool("HOMEKIT_RECORDING_COPY", style="bool"),
+                    copy_recording=env_bool("HOMEKIT_RECORDING_COPY"),
                     video_codec=(getenv("HOMEKIT_VIDEO_CODEC") or "libx264").strip().lower(),
                     ffmpeg_threads=int(getenv("HOMEKIT_FFMPEG_THREADS", "2")),
                     max_fps=int(max_fps_env) if max_fps_env else None,

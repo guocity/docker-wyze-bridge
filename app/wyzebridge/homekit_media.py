@@ -2,8 +2,11 @@ import asyncio
 import base64
 import ipaddress
 import os
+import struct
 from contextlib import suppress
 from urllib.parse import quote
+
+from pyhap.hds_recording import RecordingPacket, _read_mp4_box
 
 RESOLUTIONS = ((1920, 1080, 30), (1280, 720, 30), (640, 360, 30), (320, 240, 15))
 RESOLUTION_SIZES = frozenset((w, h) for w, h, _ in RESOLUTIONS)
@@ -13,6 +16,59 @@ VIDEO_CODECS = ("libx264", "h264_v4l2m2m")
 FRAGMENT_SECONDS = 4
 
 
+def _boxes(data):
+    """Walk immediate children of a bounded ISO BMFF box."""
+    offset = 0
+    while len(data) - offset >= 8:
+        size, kind = struct.unpack_from(">I4s", data, offset)
+        header = 8
+        if size == 1:
+            if len(data) - offset < 16:
+                return
+            size = struct.unpack_from(">Q", data, offset + 8)[0]
+            header = 16
+        elif size == 0:
+            size = len(data) - offset
+        if size < header or size > len(data) - offset:
+            return
+        yield kind, data[offset + header:offset + size]
+        offset += size
+
+
+def recorded_video_format(initialization):
+    """Read the video sample entry in FFmpeg's init segment without opening another RTSP reader."""
+    children = [memoryview(initialization)]
+    for tag in (b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"):
+        children = [body for parent in children for kind, body in _boxes(parent) if kind == tag]
+    for stsd in children:
+        for codec, entry in _boxes(stsd[8:]):  # full-box header and entry count
+            if codec in (b"avc1", b"hvc1", b"hev1") and len(entry) >= 28:
+                width, height = struct.unpack_from(">HH", entry, 24)
+                if width and height:
+                    return codec, width, height
+    return None
+
+
+async def hevc_recording_packets(reader):
+    """Keep FFmpeg's producer reference time box together with the media it timestamps."""
+    data = bytearray()
+    initialized = False
+    while True:
+        limit = 64 * 1024 * 1024 if initialized else 4 * 1024 * 1024
+        box = await _read_mp4_box(reader, limit - len(data))
+        if box is None:
+            break
+        kind = box[4:8]
+        if not initialized or kind in (b"prft", b"moof", b"mdat"):
+            data.extend(box)
+        if kind == b"moov" or (initialized and kind == b"mdat"):
+            initialized = True
+            yield RecordingPacket(bytes(data))
+            data.clear()
+    if initialized:
+        yield RecordingPacket(b"", is_last=True)
+
+
 def supported_resolutions(max_fps=None):
     if max_fps is None:
         return RESOLUTIONS
@@ -20,10 +76,7 @@ def supported_resolutions(max_fps=None):
     return tuple((w, h, min(fps, cap)) for w, h, fps in RESOLUTIONS)
 
 
-def rtsp_port():
-    override = (os.getenv("HOMEKIT_RTSP_PORT") or "").strip()
-    if override.isdigit() and 1 <= int(override) <= 65535:
-        return int(override)
+def mediamtx_rtsp_port():
     address = (os.getenv("MTX_RTSPADDRESS") or ":8554").strip()
     port_str = address.rsplit(":", 1)[-1]
     if port_str.isdigit():
@@ -34,11 +87,13 @@ def rtsp_port():
 
 
 def rtsp_input(uri):
+    override = (os.getenv("HOMEKIT_RTSP_PORT") or "").strip()
+    port = int(override) if override.isdigit() and 1 <= int(override) <= 65535 else mediamtx_rtsp_port()
     return [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
-        "-fflags", "+nobuffer", "-flags", "+low_delay",
+        "-flags", "+low_delay",
         "-rtsp_transport", "tcp", "-timeout", "35000000",
-        "-i", f"rtsp://127.0.0.1:{rtsp_port()}/{quote(uri, safe='')}",
+        "-i", f"rtsp://127.0.0.1:{port}/{quote(uri, safe='')}",
     ]
 
 
@@ -54,19 +109,19 @@ def video_options(size, profile, level, bitrate, keyframes, codec="libx264", thr
         raise ValueError(f"Unsupported HomeKit video codec: {codec}")
     width, height, fps = size
     threads = max(1, min(int(threads), 8))
+    filters = f"fps={fps},{scale(width, height)}"
     if codec == "h264_v4l2m2m":
         return [
             "-map", "0:v:0", "-c:v", "h264_v4l2m2m",
-            "-num_output_buffers", "32", "-num_capture_buffers", "16",
-            "-pix_fmt", "yuv420p", "-vf", scale(width, height),
-            "-r", str(fps), "-b:v", f"{bitrate}k", "-maxrate", f"{bitrate}k",
+            "-pix_fmt", "yuv420p", "-vf", filters,
+            "-b:v", f"{bitrate}k", "-maxrate", f"{bitrate}k",
             "-bufsize", f"{bitrate * 2}k", "-g", str(keyframes),
         ]
     x264 = {"baseline": "cabac=0:8x8dct=0", "main": "cabac=1:8x8dct=0", "high": "cabac=1:8x8dct=1"}
     return [
         "-map", "0:v:0", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
         "-threads", str(threads), "-pix_fmt", "yuv420p", "-profile:v", profile, "-level:v", level,
-        "-x264-params", x264[profile], "-vf", scale(width, height), "-r", str(fps), "-b:v", f"{bitrate}k",
+        "-x264-params", x264[profile], "-vf", filters, "-b:v", f"{bitrate}k",
         "-maxrate", f"{bitrate}k", "-bufsize", f"{bitrate * 2}k", "-g", str(keyframes),
         "-sc_threshold", "0",
     ]
@@ -98,7 +153,7 @@ def live_command(uri, config, audio, video_codec="libx264", threads=2):
     level = LEVELS[config["v_level"][0]]
     bitrate = max(64, min(config["v_max_bitrate"], 6000))
     mtu = max(256, min(int.from_bytes(config.get("v_max_mtu") or b"", "little") or 1200, 1378))
-    command = rtsp_input(uri)
+    command = rtsp_input(uri) + ["-filter_threads", str(threads)]
     send_audio = audio and config.get("a_codec") == b"\x03"
     command += video_options(size, profile, level, bitrate, size[2] * 2, codec=video_codec, threads=threads)
     command += ["-an", "-sn", "-dn"] + rtp_output(config, "v", mtu, config["local_video_port"])
@@ -114,7 +169,8 @@ def live_command(uri, config, audio, video_codec="libx264", threads=2):
     return command
 
 
-def recording_command(uri, config, audio, copy_video=False, video_codec="libx264", threads=2):
+def recording_command(uri, config, audio, copy_video=False, video_codec="libx264", threads=2, remux_hevc=False):
+    """Read RTSP for buffering, or the buffered fMP4 on stdin when uri is None."""
     video = config.video
     attributes = video.attributes[0]
     size = (attributes.width, attributes.height, attributes.frame_rate)
@@ -125,16 +181,27 @@ def recording_command(uri, config, audio, copy_video=False, video_codec="libx264
     containers = getattr(config.recording, "media_containers", None) or ()
     fragment_ms = containers[0].fragment_length_ms if containers else FRAGMENT_SECONDS * 1000
     fragment_seconds = max(1, min(round(fragment_ms / 1000), 10))
-    command = rtsp_input(uri)
-    if copy_video:
-        command += ["-map", "0:v:0", "-c:v", "copy"]
+    if uri is None:
+        command = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-threads", str(threads), "-f", "mp4", "-i", "pipe:0",
+        ]
     else:
-        command += video_options(
+        command = rtsp_input(uri)
+    if copy_video or remux_hevc:
+        command += ["-map", "0:v:0", "-c:v", "copy"]
+        if remux_hevc:
+            command += ["-tag:v", "hvc1", "-write_prft", "wallclock"]
+    else:
+        command += ["-filter_threads", str(threads)] + video_options(
             size, PROFILES[video.profile], LEVELS[video.level],
             max(64, min(video.bitrate_kbps, 6000)), size[2] * fragment_seconds,
             codec=video_codec, threads=threads,
         )
-    if audio:
+    if audio and uri is None:
+        # The shared prebuffer already contains the negotiated AAC track.
+        command += ["-map", "0:a:0?", "-c:a", "copy"]
+    elif audio:
         if config.audio.codec_type != 0 or config.audio.sample_rate != 3:
             raise ValueError("Unsupported HomeKit recording audio configuration")
         audio_bitrate = max(16, min(config.audio.max_audio_bitrate_kbps or 64, 128))
@@ -143,7 +210,7 @@ def recording_command(uri, config, audio, copy_video=False, video_codec="libx264
         command += ["-an"]
     return command + [
         "-sn", "-dn", "-movflags", "+empty_moov+delay_moov+default_base_moof+frag_keyframe+skip_trailer",
-        "-flush_packets", "1", "-f", "mp4", "pipe:1",
+        "-min_frag_duration", str(fragment_ms * 1000), "-flush_packets", "1", "-f", "mp4", "pipe:1",
     ]
 
 

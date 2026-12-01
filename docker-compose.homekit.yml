@@ -27,9 +27,6 @@ services:
         stop_grace_period: 25s
         mem_limit: 2g
         memswap_limit: 2g
-        # Raspberry Pi 4 VideoCore VI hardware H.264 encoder for HOMEKIT_VIDEO_CODEC=h264_v4l2m2m
-        devices:
-            - /dev/video11:/dev/video11
         environment:
             HOMEKIT: 'true'
             HOMEKIT_IP: ${HOMEKIT_IP:?Set HOMEKIT_IP to the Linux host LAN IPv4 address}
@@ -41,7 +38,7 @@ services:
             HOMEKIT_VIDEO_CODEC: ${HOMEKIT_VIDEO_CODEC:-libx264}
             HOMEKIT_FFMPEG_THREADS: ${HOMEKIT_FFMPEG_THREADS:-2}
             HOMEKIT_MAX_FPS: ${HOMEKIT_MAX_FPS:-15}
-            HOMEKIT_WARM_STREAMS: ${HOMEKIT_WARM_STREAMS:-true}
+            HOMEKIT_WARM_STREAMS: ${HOMEKIT_WARM_STREAMS:-false}
             MOTION_API: ${MOTION_API:-false}
             ENABLE_AUDIO: ${ENABLE_AUDIO:-false}
             WB_AUTH: ${WB_AUTH:-true}

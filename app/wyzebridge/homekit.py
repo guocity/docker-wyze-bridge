@@ -4,7 +4,7 @@ import os
 import socket
 import struct
 from collections import deque
-from contextlib import suppress
+from contextlib import aclosing, suppress
 from hashlib import sha256
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -25,20 +25,18 @@ from pyhap.hds_recording import RecordingPacket, fmp4_recording_packets
 from zeroconf import IPVersion
 from zeroconf.asyncio import AsyncZeroconf
 
+from wyzebridge.homekit_hubs import HomeHubs
 from wyzebridge.homekit_media import (
-    FRAGMENT_SECONDS, VIDEO_CODECS, live_command, recording_command, rtsp_input,
-    scale, stop_process, supported_resolutions,
+    FRAGMENT_SECONDS, VIDEO_CODECS, live_command, mediamtx_rtsp_port, recording_command, rtsp_input,
+    hevc_recording_packets, recorded_video_format, scale, stop_process, supported_resolutions,
 )
 
 logger = logging.getLogger("WyzeBridge")
-_hds_logger = logging.getLogger("pyhap.hds_recording")
-_hds_logger.setLevel(logging.DEBUG)
-if not _hds_logger.handlers:
-    _hds_logger.addHandler(logging.StreamHandler())
 PIPE = asyncio.subprocess.PIPE
 DEVNULL = asyncio.subprocess.DEVNULL
 MOTION_HOLD_SECONDS = 15
 MOTION_MAX_AGE_SECONDS = 90
+PREBUFFER_MAX_BYTES = 32 * 1024 * 1024
 RECORDER_BACKOFF_INITIAL = 2.0
 RECORDER_BACKOFF_MAX = 30.0
 SNAPSHOT_TTL_SECONDS = 20.0
@@ -49,10 +47,11 @@ WARM_BACKOFF_MAX = 60.0
 class WyzeHomeKitCamera(Camera):
     def __init__(
         self, driver, stream, address, recording,
-        copy_recording=False, video_codec="libx264", ffmpeg_threads=2, max_fps=None,
+        copy_recording=False, video_codec="libx264", ffmpeg_threads=2, max_fps=None, hubs=None,
     ):
         self.stream = stream
-        self.copy_recording = bool(copy_recording) and not getattr(stream.camera, "is_2k", False)
+        self.copy_recording = copy_recording
+        self.hubs = hubs
         self.video_codec = video_codec
         self.ffmpeg_threads = max(1, min(int(ffmpeg_threads), 8))
         self.monitor = None
@@ -60,7 +59,8 @@ class WyzeHomeKitCamera(Camera):
         self.recorder = None
         self.recording_generation = 0
         self.recording_changed = asyncio.Event()
-        self.fragments = deque(maxlen=24)
+        self.fragments = deque()
+        self.fragment_bytes = 0
         self.initialization = b""
         self.sequence = 0
         self.motion = False
@@ -246,7 +246,7 @@ class WyzeHomeKitCamera(Camera):
             try:
                 fresh = self._fetch_snapshot(size)
             except Exception as exc:
-                if jpeg:
+                if jpeg and size == cached_size and monotonic() - timestamp < 2 * SNAPSHOT_TTL_SECONDS:
                     logger.debug("[HomeKit] %s: serving cached snapshot after %s", self.display_name, type(exc).__name__)
                     return jpeg
                 raise
@@ -258,7 +258,7 @@ class WyzeHomeKitCamera(Camera):
         if self.get_service("CameraRecordingManagement") is not None:
             self.monitor = asyncio.create_task(self._monitor_recording())
         api = (os.getenv("HOMEKIT_GO2RTC_API") or "").strip().rstrip("/")
-        warm = (os.getenv("HOMEKIT_WARM_STREAMS") or "true").strip().lower() not in {"0", "false", "no", "off"}
+        warm = (os.getenv("HOMEKIT_WARM_STREAMS") or "false").strip().lower() not in {"0", "false", "no", "off"}
         if api and warm:
             self.warmer = asyncio.create_task(self._warm_go2rtc_stream(api))
 
@@ -290,7 +290,7 @@ class WyzeHomeKitCamera(Camera):
                         break
                     chunk = await asyncio.wait_for(reader.read(65536), 30)
                     if not chunk:
-                        break
+                        raise EOFError("go2rtc warm stream ended")
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -311,15 +311,14 @@ class WyzeHomeKitCamera(Camera):
                 if self.recording_active and self.homekit_camera_active and self.stream.enabled and selection:
                     settings = (selection, self.recording_audio_active and self.stream.options.audio)
                 now_mono = monotonic()
-                buffer_settings = settings if (settings and self.copy_recording) else None
-                if buffer_settings != previous:
+                if settings != previous:
                     await self._stop_recorder()
-                    previous = buffer_settings
+                    previous = settings
                     self.recorder_backoff = 0.0
                     self.next_recorder_start = 0.0
-                    if buffer_settings:
-                        self.recorder = asyncio.create_task(self._buffer_recording(*buffer_settings))
-                elif buffer_settings:
+                    if settings:
+                        self.recorder = asyncio.create_task(self._buffer_recording(*settings))
+                elif settings:
                     if self.recorder and self.recorder.done():
                         await self._stop_recorder()
                         self.recorder_backoff = (
@@ -329,7 +328,7 @@ class WyzeHomeKitCamera(Camera):
                         )
                         self.next_recorder_start = now_mono + self.recorder_backoff
                     if self.recorder is None and now_mono >= self.next_recorder_start:
-                        self.recorder = asyncio.create_task(self._buffer_recording(*buffer_settings))
+                        self.recorder = asyncio.create_task(self._buffer_recording(*settings))
                 now_wall = time()
                 motion_ts = self.stream.motion_ts
                 if settings and motion_ts > self.last_seen_motion_ts and now_wall - motion_ts < MOTION_MAX_AGE_SECONDS:
@@ -353,6 +352,7 @@ class WyzeHomeKitCamera(Camera):
             self.recorder = None
         self.recording_generation += 1
         self.fragments.clear()
+        self.fragment_bytes = 0
         self.initialization = b""
         self.recording_changed.set()
 
@@ -361,7 +361,7 @@ class WyzeHomeKitCamera(Camera):
         try:
             command = recording_command(
                 self.stream.uri, selection, audio,
-                copy_video=self.copy_recording,
+                copy_video=True,
                 video_codec=self.video_codec,
                 threads=self.ffmpeg_threads,
             )
@@ -376,7 +376,14 @@ class WyzeHomeKitCamera(Camera):
                 else:
                     self.recorder_backoff = 0.0
                     self.sequence += 1
-                    self.fragments.append((self.sequence, time(), packet.data))
+                    now = time()
+                    self.fragments.append((self.sequence, now, packet.data))
+                    self.fragment_bytes += len(packet.data)
+                    cutoff = now - MOTION_MAX_AGE_SECONDS - FRAGMENT_SECONDS
+                    while self.fragments and (
+                        self.fragments[0][1] < cutoff or self.fragment_bytes > PREBUFFER_MAX_BYTES
+                    ):
+                        self.fragment_bytes -= len(self.fragments.popleft()[2])
                 self.recording_changed.set()
         except (OSError, ValueError, IndexError, asyncio.TimeoutError, StopAsyncIteration) as exc:
             logger.warning("[HomeKit] %s: recording source interrupted (%s)", self.display_name, type(exc).__name__)
@@ -396,59 +403,89 @@ class WyzeHomeKitCamera(Camera):
             return min(chosen, fallback) - 1
         return fragments[-min(2, len(fragments))][0] - 1
 
-    async def _stream_recording_ondemand(self, stream_id):
+    def _recording_hub_version(self):
+        # HAP-python 5.2 associates each accepted dataSend/open with its manager.
+        # Match that authenticated socket, since several Home hubs may be online.
+        connection = getattr(self._recording_stream, "_connection", None)
+        transport = getattr(connection, "_transport", None)
+        peer = transport.get_extra_info("peername") if transport else None
+        return self.hubs.version_for(peer[0]) if self.hubs and peer else None
+
+    def _recording_mode(self, version, video, selected):
+        if not self.copy_recording or not video:
+            return "transcode"
+        codec, width, height = video
+        if (width, height) in ((2560, 1440), (3840, 2160)):
+            if (self.copy_recording == "native" and version and int(version.split(".")[0]) >= 27
+                    and (selected.width, selected.height) == (1920, 1080)):
+                return "copy" if codec == b"avc1" else "remux HEVC"
+        elif (codec == b"avc1" and width <= selected.width and height <= selected.height
+              and not getattr(self.stream.camera, "is_2k", False)):
+            return "copy"
+        return "transcode"
+
+    async def handle_recording_stream(self, stream_id):
+        version = self._recording_hub_version()
         selection = self.selected_recording_configuration
         if not selection:
             return
-        audio = self.recording_audio_active and self.stream.options.audio
-        process = None
-        sent = 0
-        deadline = monotonic() + 120
-        try:
-            command = recording_command(
-                self.stream.uri, selection, audio,
-                copy_video=False,
-                video_codec=self.video_codec,
-                threads=max(self.ffmpeg_threads, 4),
+        selected = selection.video.attributes[0]
+        async with aclosing(self._buffered_packets(stream_id)) as source:
+            first = await anext(source, None)
+            if first is None:
+                return
+            video = recorded_video_format(first.data)
+            mode = self._recording_mode(version, video, selected)
+            logger.info(
+                "[HomeKit] %s: recording %s, hub OS %s, source %s, selected %sx%s, mode %s",
+                self.display_name, stream_id, version or "unknown", video,
+                selected.width, selected.height, mode,
             )
-            process = await asyncio.create_subprocess_exec(*command, stdout=PIPE, stderr=DEVNULL)
-            packets = fmp4_recording_packets(process.stdout)
-            sent_init = False
-            while monotonic() < deadline:
-                packet = await asyncio.wait_for(anext(packets), 20)
-                if packet.is_last:
-                    if sent_init:
-                        yield RecordingPacket(b"", is_last=True)
-                    return
-                if not sent_init:
-                    sent_init = True
+            if mode == "copy":
+                yield first
+                async for packet in source:
                     yield packet
-                else:
-                    sent += 1
-                    last = monotonic() >= deadline or (
-                        not self.motion and monotonic() - self.last_motion >= FRAGMENT_SECONDS * 2
-                    )
-                    yield RecordingPacket(packet.data, is_last=last)
-                    if last:
-                        return
-            if sent_init:
-                yield RecordingPacket(b"", is_last=True)
-        except (OSError, ValueError, IndexError, asyncio.TimeoutError, StopAsyncIteration) as exc:
-            logger.warning("[HomeKit] %s: on-demand recording ended (%s)", self.display_name, type(exc).__name__)
-        finally:
-            if process:
-                await stop_process(process)
-            logger.info("[HomeKit] %s: HKSV recording stream %s closed (sent=%d fragments, on-demand)", self.display_name, stream_id, sent)
+                return
+            async with aclosing(self._encode_clip(source, first, selection, remux_hevc=mode == "remux HEVC")) as output:
+                async for packet in output:
+                    yield packet
 
-    async def handle_recording_stream(self, stream_id):
-        logger.info(
-            "[HomeKit] %s: HKSV recording stream %s opened (copy=%s, buffered=%d)",
-            self.display_name, stream_id, self.copy_recording, len(self.fragments),
+    async def _encode_clip(self, source, first, selection, remux_hevc=False):
+        audio = self.recording_audio_active and self.stream.options.audio
+        command = recording_command(
+            None, selection, audio, remux_hevc=remux_hevc, video_codec=self.video_codec,
+            threads=self.ffmpeg_threads,
         )
-        if not self.copy_recording and not self.fragments:
-            async for packet in self._stream_recording_ondemand(stream_id):
-                yield packet
-            return
+        process = await asyncio.create_subprocess_exec(*command, stdin=PIPE, stdout=PIPE, stderr=DEVNULL)
+
+        async def feed():
+            try:
+                process.stdin.write(first.data)
+                await process.stdin.drain()
+                async for packet in source:
+                    process.stdin.write(packet.data)
+                    await process.stdin.drain()
+                    if packet.is_last:
+                        break
+            finally:
+                process.stdin.close()
+
+        feeder = asyncio.create_task(feed())
+        try:
+            read_packets = hevc_recording_packets if remux_hevc else fmp4_recording_packets
+            async with aclosing(read_packets(process.stdout)) as packets:
+                async for packet in packets:
+                    if packet.is_last:
+                        await feeder
+                        if await process.wait():
+                            raise RuntimeError("HomeKit video encoder exited with an error")
+                    yield packet
+        finally:
+            feeder.cancel()
+            await asyncio.gather(feeder, return_exceptions=True)
+            await stop_process(process)
+
+    async def _buffered_packets(self, stream_id):
         generation = self.recording_generation
         deadline = monotonic() + 120
         sequence = None
@@ -460,7 +497,8 @@ class WyzeHomeKitCamera(Camera):
                     sequence = self._prebuffer_start_sequence()
                     yield RecordingPacket(self.initialization)
                 if sequence is not None:
-                    for number, _, data in tuple(self.fragments):
+                    batch = tuple(self.fragments)
+                    for number, _, data in batch:
                         if number <= sequence:
                             continue
                         if generation != self.recording_generation or number != sequence + 1:
@@ -469,7 +507,8 @@ class WyzeHomeKitCamera(Camera):
                         sequence = number
                         sent += 1
                         last = monotonic() >= deadline or (
-                            not self.motion and monotonic() - self.last_motion >= FRAGMENT_SECONDS * 2
+                            number == batch[-1][0] and not self.motion
+                            and monotonic() - self.last_motion >= FRAGMENT_SECONDS * 2
                         )
                         yield RecordingPacket(data, is_last=last)
                         if last:
@@ -507,7 +546,7 @@ class HomeKitServer:
         self.state_dir = Path(state_dir)
         self.base_port = base_port
         self.recording = recording
-        self.copy_recording = bool(copy_recording)
+        self.copy_recording = copy_recording
         self.video_codec = video_codec
         self.ffmpeg_threads = max(1, min(int(ffmpeg_threads), 8))
         self.max_fps = max_fps
@@ -537,9 +576,15 @@ class HomeKitServer:
         api = (os.getenv("HOMEKIT_GO2RTC_API") or "").strip().rstrip("/")
         if not api:
             return
+        from wyzebridge.auth import WbAuth
+
         wb_port = (os.getenv("FLASK_RUN_PORT") or "5000").strip()
         for _, stream in sources:
-            src = f"webrtc:http://127.0.0.1:{wb_port}/signaling/{quote(stream.uri, safe='')}?kvs#format=wyze"
+            uri = quote(stream.uri, safe="")
+            if WbAuth.enabled:
+                src = f"rtsp://127.0.0.1:{mediamtx_rtsp_port()}/{uri}"
+            else:
+                src = f"webrtc:http://127.0.0.1:{wb_port}/signaling/{uri}?kvs#format=wyze"
             url = f"{api}/api/streams?{urlencode({'name': stream.uri, 'src': src})}"
             for attempt in range(5):
                 try:
@@ -560,6 +605,7 @@ class HomeKitServer:
 
     async def _serve(self, sources):
         drivers = []
+        hubs = HomeHubs()
         try:
             await self._register_go2rtc(sources)
             for port, (mac, stream) in enumerate(sources, self.base_port):
@@ -578,7 +624,7 @@ class HomeKitServer:
                         copy_recording=self.copy_recording,
                         video_codec=self.video_codec,
                         ffmpeg_threads=self.ffmpeg_threads,
-                        max_fps=self.max_fps,
+                        max_fps=self.max_fps, hubs=hubs,
                     )
                     driver.add_accessory(accessory)
                     await driver.async_start()
@@ -593,8 +639,11 @@ class HomeKitServer:
                             with suppress(Exception):
                                 await driver.advertiser.async_unregister_service(driver.mdns_service_info)
                         await driver.advertiser.async_close()
+            if drivers and self.recording:
+                hubs.start(drivers[0].advertiser.zeroconf)
             await self.shutdown.wait()
         finally:
+            await hubs.stop()
             await asyncio.gather(*(driver.async_stop() for driver in drivers), return_exceptions=True)
 
     def stop(self):
