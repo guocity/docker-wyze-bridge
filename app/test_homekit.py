@@ -221,6 +221,7 @@ class AccessoryTests(unittest.IsolatedAsyncioTestCase):
     async def test_monitor_recording_triggers_delayed_motion_and_backs_off_failures(self):
         with tempfile.TemporaryDirectory() as tmp:
             _, camera = self.make_accessory(Path(tmp) / "state", True)
+            camera.copy_recording = True
             camera.get_service("CameraRecordingManagement").get_characteristic("Active").set_value(
                 1, should_notify=False,
             )

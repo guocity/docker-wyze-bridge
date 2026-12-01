@@ -1,4 +1,20 @@
 services:
+    go2rtc:
+        image: alexxit/go2rtc:latest
+        restart: unless-stopped
+        network_mode: host
+        mem_limit: 512m
+        memswap_limit: 512m
+        command:
+            - go2rtc
+            - -c
+            - '{api: {listen: "127.0.0.1:1984"}, rtsp: {listen: "127.0.0.1:8556"}}'
+        logging:
+            driver: json-file
+            options:
+                max-size: '10m'
+                max-file: '3'
+
     wyze-bridge:
         build:
             context: .
@@ -6,23 +22,29 @@ services:
         image: wyze-bridge-homekit:local
         restart: unless-stopped
         network_mode: host
+        depends_on:
+            - go2rtc
         stop_grace_period: 25s
         mem_limit: 2g
         memswap_limit: 2g
-        # Optional: uncomment on Raspberry Pi 4 with HOMEKIT_VIDEO_CODEC=h264_v4l2m2m
-        # devices:
-        #     - /dev/video11:/dev/video11
+        # Raspberry Pi 4 VideoCore VI hardware H.264 encoder for HOMEKIT_VIDEO_CODEC=h264_v4l2m2m
+        devices:
+            - /dev/video11:/dev/video11
         environment:
             HOMEKIT: 'true'
             HOMEKIT_IP: ${HOMEKIT_IP:?Set HOMEKIT_IP to the Linux host LAN IPv4 address}
             HOMEKIT_PORT: ${HOMEKIT_PORT:-51826}
+            HOMEKIT_RTSP_PORT: ${HOMEKIT_RTSP_PORT:-8556}
+            HOMEKIT_GO2RTC_API: ${HOMEKIT_GO2RTC_API:-http://127.0.0.1:1984}
             HOMEKIT_RECORDING: ${HOMEKIT_RECORDING:-false}
             HOMEKIT_RECORDING_COPY: ${HOMEKIT_RECORDING_COPY:-true}
             HOMEKIT_VIDEO_CODEC: ${HOMEKIT_VIDEO_CODEC:-libx264}
             HOMEKIT_FFMPEG_THREADS: ${HOMEKIT_FFMPEG_THREADS:-2}
-            HOMEKIT_MAX_FPS: ${HOMEKIT_MAX_FPS:-20}
+            HOMEKIT_MAX_FPS: ${HOMEKIT_MAX_FPS:-15}
+            HOMEKIT_WARM_STREAMS: ${HOMEKIT_WARM_STREAMS:-true}
             MOTION_API: ${MOTION_API:-false}
             ENABLE_AUDIO: ${ENABLE_AUDIO:-false}
+            WB_AUTH: ${WB_AUTH:-true}
             WYZE_EMAIL: ${WYZE_EMAIL:-}
             WYZE_PASSWORD: ${WYZE_PASSWORD:-}
             API_ID: ${API_ID:-}

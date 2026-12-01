@@ -53,7 +53,7 @@ class WyzeEvents:
         logger.debug(f"[MOTION] New motion event: {event['event_id']}")
         self.events.append(event["event_id"])
         self.last_ts = int(event["event_ts"] / 1000)
-        if time.time() - self.last_ts < 30:
+        if time.time() - self.last_ts < 90:
             # v2 uses device_mac and v4 uses device_id
             self.set_motion(event["device_id"], event["file_list"])
 

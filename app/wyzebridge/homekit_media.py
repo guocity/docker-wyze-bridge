@@ -21,6 +21,9 @@ def supported_resolutions(max_fps=None):
 
 
 def rtsp_port():
+    override = (os.getenv("HOMEKIT_RTSP_PORT") or "").strip()
+    if override.isdigit() and 1 <= int(override) <= 65535:
+        return int(override)
     address = (os.getenv("MTX_RTSPADDRESS") or ":8554").strip()
     port_str = address.rsplit(":", 1)[-1]
     if port_str.isdigit():
@@ -41,7 +44,7 @@ def rtsp_input(uri):
 
 def scale(width, height):
     return (
-        f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+        f"scale={width}:{height}:flags=fast_bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2,"
         f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
     )
 
@@ -139,7 +142,7 @@ def recording_command(uri, config, audio, copy_video=False, video_codec="libx264
     else:
         command += ["-an"]
     return command + [
-        "-sn", "-dn", "-movflags", "+empty_moov+default_base_moof+frag_keyframe+skip_trailer",
+        "-sn", "-dn", "-movflags", "+empty_moov+delay_moov+default_base_moof+frag_keyframe+skip_trailer",
         "-flush_packets", "1", "-f", "mp4", "pipe:1",
     ]
 
