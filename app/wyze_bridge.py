@@ -1,6 +1,8 @@
 import signal
 import sys
 from dataclasses import replace
+from os import getenv
+from pathlib import Path
 from threading import Thread
 
 from wyzebridge import config
@@ -15,7 +17,7 @@ from wyzecam.api_models import WyzeCamera
 
 
 class WyzeBridge(Thread):
-    __slots__ = "api", "streams", "mtx"
+    __slots__ = "api", "streams", "mtx", "homekit"
 
     def __init__(self) -> None:
         Thread.__init__(self)
@@ -25,6 +27,22 @@ class WyzeBridge(Thread):
         self.api: WyzeApi = WyzeApi()
         self.streams: StreamManager = StreamManager()
         self.mtx: MtxServer = MtxServer()
+        self.homekit = None
+        if env_bool("HOMEKIT", style="bool"):
+            from wyzebridge.homekit import HomeKitServer
+
+            recording = env_bool("HOMEKIT_RECORDING", style="bool")
+            if recording and not config.MOTION:
+                logger.warning("[HomeKit] HOMEKIT_RECORDING requires MOTION_API; publishing live cameras only")
+            try:
+                self.homekit = HomeKitServer(
+                    getenv("HOMEKIT_IP") or config.BRIDGE_IP,
+                    Path(config.TOKEN_PATH) / "homekit",
+                    int(getenv("HOMEKIT_PORT", "51826")),
+                    recording and config.MOTION,
+                )
+            except (TypeError, ValueError) as exc:
+                logger.error("[HomeKit] Invalid configuration: %s", exc)
         self.mtx.setup_webrtc(config.BRIDGE_IP)
         if config.LLHLS:
             self.mtx.setup_llhls(config.TOKEN_PATH, bool(config.HASS_TOKEN))
@@ -40,18 +58,28 @@ class WyzeBridge(Thread):
         if self.streams.total < 1:
             return signal.raise_signal(signal.SIGINT)
         self.mtx.start()
+        if self.homekit:
+            try:
+                self.homekit.start(self.streams.streams.values())
+            except (OSError, ValueError) as exc:
+                logger.error("[HomeKit] Could not start: %s", exc)
         self.streams.monitor_streams(self.mtx.health_check)
 
     def restart(self, fresh_data: bool = False) -> None:
-        self.mtx.stop()
-        self.streams.stop_all()
+        self._stop_services()
         self._initialize(fresh_data)
 
     def refresh_cams(self) -> None:
-        self.mtx.stop()
-        self.streams.stop_all()
+        self._stop_services()
         self.api.get_cameras(fresh_data=True)
         self._initialize(False)
+
+    def _stop_services(self):
+        if self.homekit:
+            self.homekit.stop()
+        self.mtx.stop()
+        self.streams.stop_all()
+        self.streams.streams.clear()
 
     def setup_streams(self):
         """Gather and setup streams for each camera."""
@@ -100,11 +128,7 @@ class WyzeBridge(Thread):
 
     def clean_up(self, *_):
         """Stop all streams and clean up before shutdown."""
-        if self.streams.stop_flag:
-            sys.exit(0)
-        if self.streams:
-            self.streams.stop_all()
-        self.mtx.stop()
+        self._stop_services()
         logger.info("👋 goodbye!")
         sys.exit(0)
 

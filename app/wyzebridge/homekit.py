@@ -1,0 +1,369 @@
+import asyncio
+import logging
+import socket
+import struct
+from collections import deque
+from contextlib import suppress
+from hashlib import sha256
+from ipaddress import IPv4Address
+from pathlib import Path
+from subprocess import DEVNULL as SUBPROCESS_DEVNULL, PIPE as SUBPROCESS_PIPE, run
+from threading import Lock, Thread
+from time import monotonic, time
+from uuid import UUID
+
+from pyhap import tlv
+from pyhap.accessory_driver import AccessoryDriver
+from pyhap.camera import (
+    SETUP_ADDR_INFO, SETUP_STATUS, SETUP_TYPES, Camera,
+)
+from pyhap.hds_recording import RecordingPacket, fmp4_recording_packets
+from zeroconf import IPVersion
+from zeroconf.asyncio import AsyncZeroconf
+
+from wyzebridge.homekit_media import (
+    FRAGMENT_SECONDS, RESOLUTIONS, live_command, recording_command, rtsp_input,
+    scale, stop_process,
+)
+
+logger = logging.getLogger("WyzeBridge")
+PIPE = asyncio.subprocess.PIPE
+DEVNULL = asyncio.subprocess.DEVNULL
+
+
+class WyzeHomeKitCamera(Camera):
+    def __init__(self, driver, stream, address, recording):
+        self.stream = stream
+        self.monitor = None
+        self.recorder = None
+        self.recording_generation = 0
+        self.recording_changed = asyncio.Event()
+        self.fragments = deque(maxlen=6)
+        self.initialization = b""
+        self.sequence = 0
+        self.motion = False
+        self.last_motion = 0.0
+        self.shutting_down = False
+        self.live_lock = asyncio.Lock()
+        self.snapshot_lock = Lock()
+        self.snapshot = (0.0, None, b"")
+        options = {
+            "address": address,
+            "srtp": True,
+            "stream_count": 2,
+            "video": {
+                "codec": {"profiles": [b"\x00", b"\x01", b"\x02"], "levels": [b"\x02"]},
+                "resolutions": RESOLUTIONS,
+            },
+            "audio": {"codecs": [{"type": "OPUS", "samplerate": 24}]},
+            "recording": recording,
+            "recording_audio": stream.options.audio,
+        }
+        name = stream.camera.nickname or stream.uri
+        super().__init__(options, driver, name[:48], aid=1)
+        self.set_info_service(manufacturer="Wyze", model=stream.camera.product_model)
+
+    def _default_recording_configs(self, options):
+        general, video, audio = super()._default_recording_configs(options)
+        video[0].level = [2]
+        return general, video, audio
+
+    def _homekit_camera_on(self):
+        return self.homekit_camera_active
+
+    def homekit_camera_active_changed(self, active):
+        if not active:
+            self.driver.add_job(self._stop_live_sessions)
+
+    async def _stop_live_sessions(self):
+        async with self.live_lock:
+            for session in tuple(self.sessions.values()):
+                await self._stop_live(session)
+                self.set_streaming_available(session["stream_idx"])
+
+    def setup_message(self):
+        logger.info("[HomeKit] Pair %s in Apple Home using %s", self.display_name, self.driver.state.pincode.decode())
+
+    def set_endpoints(self, value, stream_idx=0):
+        # HAP-python 5.2 echoes the controller's ports for one-way streams.
+        # Reserve local RTCP endpoints and return those to the controller instead.
+        request = tlv.decode(value, from_base64=True)
+        session_id = UUID(bytes=request[SETUP_TYPES["SESSION_ID"]])
+        existing = next((s for s in self.sessions.values() if s["stream_idx"] == stream_idx), None)
+        if existing and (existing.get("process") or existing.get("starting")):
+            self._management[stream_idx].get_characteristic("SetupEndpoints").set_value(
+                tlv.encode(SETUP_TYPES["SESSION_ID"], session_id.bytes,
+                           SETUP_TYPES["STATUS"], SETUP_STATUS["BUSY"], to_base64=True)
+            )
+            return
+        if existing:
+            self.sessions.pop(existing["id"])
+            self._release_ports(existing)
+        super().set_endpoints(value, stream_idx)
+        session = self.sessions.get(session_id)
+        if session is None:
+            return
+        characteristic = self._management[stream_idx].get_characteristic("SetupEndpoints")
+        response = tlv.decode(characteristic.value, from_base64=True)
+        address = tlv.decode(response[SETUP_TYPES["ADDRESS"]])
+        sockets = session["ports"] = []
+        try:
+            for media in ("video", "audio"):
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sockets.append(sock)
+                sock.bind((self.stream_address, 0))
+                port = session[f"local_{media}_port"] = sock.getsockname()[1]
+                address[SETUP_ADDR_INFO[f"{media.upper()}_RTP_PORT"]] = struct.pack("<H", port)
+        except OSError:
+            self._release_ports(session)
+            self.sessions.pop(session_id, None)
+            response = {SETUP_TYPES["SESSION_ID"]: session_id.bytes, SETUP_TYPES["STATUS"]: SETUP_STATUS["ERROR"]}
+        else:
+            response[SETUP_TYPES["ADDRESS"]] = tlv.encode(*(item for pair in address.items() for item in pair))
+            session["expires"] = self.driver.loop.call_later(30, self._expire_session, session)
+        characteristic.set_value(tlv.encode(*(item for pair in response.items() for item in pair), to_base64=True))
+
+    def _expire_session(self, session):
+        self._release_ports(session)
+
+    @staticmethod
+    def _release_ports(session):
+        if timer := session.pop("expires", None):
+            timer.cancel()
+        for sock in session.pop("ports", ()):
+            sock.close()
+
+    async def start_stream(self, session_info, stream_config):
+        async with self.live_lock:
+            if self.shutting_down or not self._homekit_camera_on() or not self.stream.enabled:
+                await self._stop_live(session_info)
+                return False
+            if "ports" not in session_info and "config" not in session_info:
+                return False
+            config = {**session_info.get("config", {}), **stream_config}
+            session_info["starting"] = True
+            self._release_ports(session_info)
+            try:
+                command = live_command(self.stream.uri, config, self.stream.options.audio)
+                await self._stop_live(session_info)
+                process = await asyncio.create_subprocess_exec(*command, stdout=DEVNULL, stderr=DEVNULL)
+            except (OSError, ValueError, KeyError, IndexError) as exc:
+                await self._stop_live(session_info)
+                logger.warning("[HomeKit] %s: could not start live stream (%s)", self.display_name, type(exc).__name__)
+                return False
+            finally:
+                session_info.pop("starting", None)
+            session_info.update(process=process, config=config)
+            session_info["watch"] = asyncio.create_task(self._watch_live(session_info, process))
+            return True
+
+    async def reconfigure_stream(self, session_info, stream_config):
+        # Keep the RTP sequence and timestamp continuity for an existing session.
+        return bool(session_info.get("process"))
+
+    async def _watch_live(self, session, process):
+        await process.wait()
+        if session.get("process") is process and self.sessions.get(session["id"]) is session:
+            session.pop("process", None)
+            session.pop("watch", None)
+            self.set_streaming_available(session["stream_idx"])
+            logger.warning("[HomeKit] %s: live source ended (FFmpeg %s)", self.display_name, process.returncode)
+
+    async def _stop_live(self, session):
+        self._release_ports(session)
+        if watch := session.pop("watch", None):
+            watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
+        if process := session.pop("process", None):
+            await stop_process(process)
+
+    async def stop_stream(self, session_info):
+        async with self.live_lock:
+            await self._stop_live(session_info)
+
+    def get_snapshot(self, image_size):
+        if not self._homekit_camera_on() or not self.stream.enabled:
+            raise RuntimeError("HomeKit camera is off")
+        size = tuple(max(2, min(int(image_size[key]), limit)) & ~1
+                     for key, limit in (("image-width", 1920), ("image-height", 1080)))
+        with self.snapshot_lock:
+            timestamp, cached_size, jpeg = self.snapshot
+            if size == cached_size and monotonic() - timestamp < 5:
+                return jpeg
+            result = run(rtsp_input(self.stream.uri) + [
+                "-map", "0:v:0", "-vf", scale(*size), "-frames:v", "1", "-an",
+                "-c:v", "mjpeg", "-threads", "1", "-f", "image2pipe", "pipe:1",
+            ], stdout=SUBPROCESS_PIPE, stderr=SUBPROCESS_DEVNULL, timeout=8, check=True)
+            if not result.stdout.startswith(b"\xff\xd8"):
+                raise RuntimeError("HomeKit snapshot was not a JPEG")
+            self.snapshot = (monotonic(), size, result.stdout)
+            return result.stdout
+
+    async def run(self):
+        await super().run()
+        if self.get_service("CameraRecordingManagement") is not None:
+            self.monitor = asyncio.create_task(self._monitor_recording())
+
+    async def _monitor_recording(self):
+        previous = None
+        try:
+            while True:
+                selection = self.selected_recording_configuration
+                settings = None
+                if self.recording_active and self.homekit_camera_active and self.stream.enabled and selection:
+                    settings = (selection, self.recording_audio_active and self.stream.options.audio)
+                if settings != previous or (settings and self.recorder and self.recorder.done()):
+                    await self._stop_recorder()
+                    previous = settings
+                    if settings:
+                        self.recorder = asyncio.create_task(self._buffer_recording(*settings))
+                detected = bool(settings and time() - self.stream.motion_ts < 20)
+                if detected:
+                    self.last_motion = monotonic()
+                if self.motion != detected:
+                    self.motion = detected
+                    self.set_motion_detected(detected)
+                await asyncio.sleep(1)
+        finally:
+            await self._stop_recorder()
+
+    async def _stop_recorder(self):
+        if self.recorder:
+            self.recorder.cancel()
+            await asyncio.gather(self.recorder, return_exceptions=True)
+            self.recorder = None
+        self.recording_generation += 1
+        self.fragments.clear()
+        self.initialization = b""
+        self.recording_changed.set()
+
+    async def _buffer_recording(self, selection, audio):
+        process = None
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *recording_command(self.stream.uri, selection, audio), stdout=PIPE, stderr=DEVNULL,
+            )
+            packets = fmp4_recording_packets(process.stdout)
+            while True:
+                packet = await asyncio.wait_for(anext(packets), 40)
+                if packet.is_last:
+                    break
+                if not self.initialization:
+                    self.initialization = packet.data
+                else:
+                    self.sequence += 1
+                    self.fragments.append((self.sequence, packet.data))
+                self.recording_changed.set()
+        except (OSError, ValueError, IndexError, asyncio.TimeoutError, StopAsyncIteration) as exc:
+            logger.warning("[HomeKit] %s: recording source interrupted (%s)", self.display_name, type(exc).__name__)
+        finally:
+            if process:
+                await stop_process(process)
+            self.recording_changed.set()
+
+    async def handle_recording_stream(self, stream_id):
+        generation = self.recording_generation
+        deadline = monotonic() + 120
+        sequence = None
+        while generation == self.recording_generation and monotonic() < deadline:
+            self.recording_changed.clear()
+            if self.initialization and self.fragments and sequence is None:
+                sequence = self.fragments[-min(2, len(self.fragments))][0] - 1
+                yield RecordingPacket(self.initialization)
+            if sequence is not None:
+                for number, data in tuple(self.fragments):
+                    if number <= sequence:
+                        continue
+                    if generation != self.recording_generation or number != sequence + 1:
+                        yield RecordingPacket(b"", is_last=True)
+                        return
+                    sequence = number
+                    last = monotonic() >= deadline or (
+                        not self.motion and monotonic() - self.last_motion >= FRAGMENT_SECONDS * 2
+                    )
+                    yield RecordingPacket(data, is_last=last)
+                    if last:
+                        return
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self.recording_changed.wait(), 1)
+        if sequence is not None:
+            yield RecordingPacket(b"", is_last=True)
+
+    async def stop(self):
+        self.shutting_down = True
+        if self.monitor:
+            self.monitor.cancel()
+            await asyncio.gather(self.monitor, return_exceptions=True)
+        await self.stop_recording_transport()
+        await asyncio.gather(*(self.stop_stream(session) for session in tuple(self.sessions.values())))
+
+
+class HomeKitServer:
+    def __init__(self, address, state_dir, base_port, recording):
+        ip = IPv4Address(address)
+        if ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local:
+            raise ValueError("HOMEKIT_IP must be the host's LAN IPv4 address")
+        if not 1024 <= base_port <= 65535:
+            raise ValueError("HOMEKIT_PORT must be between 1024 and 65535")
+        self.address = str(ip)
+        self.state_dir = Path(state_dir)
+        self.base_port = base_port
+        self.recording = recording
+        self.thread = None
+        self.loop = None
+        self.shutdown = None
+
+    def start(self, streams):
+        if self.thread and self.thread.is_alive():
+            return
+        sources = sorted({s.camera.mac: s for s in streams if s.enabled and not s.options.substream}.items())
+        if not sources:
+            return
+        if self.base_port + len(sources) - 1 > 65535:
+            raise ValueError("Not enough HomeKit TCP ports for the configured cameras")
+        self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.loop = asyncio.new_event_loop()
+        self.shutdown = asyncio.Event()
+        self.thread = Thread(target=self._run, args=(sources,), name="HomeKit", daemon=True)
+        self.thread.start()
+
+    def _run(self, sources):
+        with asyncio.Runner(loop_factory=lambda: self.loop) as runner:
+            runner.run(self._serve(sources))
+
+    async def _serve(self, sources):
+        drivers = []
+        try:
+            for port, (mac, stream) in enumerate(sources, self.base_port):
+                if self.shutdown.is_set():
+                    break
+                driver = None
+                try:
+                    state = self.state_dir / f"{sha256(mac.encode()).hexdigest()}.state"
+                    driver = AccessoryDriver(
+                        loop=asyncio.get_running_loop(), address=self.address,
+                        listen_address=self.address, port=port, persist_file=str(state),
+                        async_zeroconf_instance=AsyncZeroconf(interfaces=[self.address], ip_version=IPVersion.V4Only),
+                    )
+                    accessory = WyzeHomeKitCamera(driver, stream, self.address, self.recording)
+                    driver.add_accessory(accessory)
+                    await driver.async_start()
+                    drivers.append(driver)
+                    logger.info("[HomeKit] %s listening on TCP %s", accessory.display_name, port)
+                except Exception:
+                    logger.exception("[HomeKit] Could not publish %s on TCP %s", stream.uri, port)
+                    if driver:
+                        if driver.http_server.server is not None:
+                            driver.http_server.async_stop()
+                        await driver.advertiser.async_close()
+            await self.shutdown.wait()
+        finally:
+            await asyncio.gather(*(driver.async_stop() for driver in drivers), return_exceptions=True)
+
+    def stop(self):
+        if self.thread and self.thread.is_alive():
+            with suppress(RuntimeError):
+                self.loop.call_soon_threadsafe(self.shutdown.set)
+            self.thread.join(timeout=12)
+            if self.thread.is_alive():
+                logger.warning("[HomeKit] Shutdown is still in progress")

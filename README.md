@@ -57,6 +57,21 @@ You can then use the web interface at `http://localhost:5050` where `localhost` 
 
 See [basic usage](#basic-usage) for additional information or visit the [wiki page](https://github.com/mrlt8/docker-wyze-bridge/wiki/Home-Assistant) for additional information on using the bridge as a Home Assistant Add-on.
 
+## Apple Home cameras (without Scrypted)
+
+The bridge can publish each enabled Wyze camera as a standalone Apple Home camera. Pair each camera once; the iPhone handles setup and the HomePod mini acts as the home hub. Auxiliary RTSP URLs (substreams and firmware proxies) are not paired separately.
+
+1. Use a **Linux Docker host** on the same LAN as your iPhone and HomePod mini. Native HomeKit requires multicast DNS and dynamically allocated media ports. Docker Desktop on macOS is not supported by this setup; use a Linux host or a Linux VM with a bridged LAN interface.
+2. Export `HOMEKIT_IP` with the Linux host’s LAN IPv4 address (for example, `export HOMEKIT_IP=192.168.1.50`). Start with `docker compose -f docker-compose.homekit.yml up -d --build`. Use this file instead of the standard sample, not alongside it. To adapt an existing Linux Compose service, build this checkout, use `network_mode: host`, remove `ports:`, set `HOMEKIT=true` and `HOMEKIT_IP`, and retain its `/tokens` volume and Wyze credentials.
+3. Run `docker compose -f docker-compose.homekit.yml logs --tail=200 wyze-bridge` locally for the individual pairing codes. In Apple Home, choose **Add Accessory → More Options**, pick each camera, and enter its code. If Apple Home shows a Scrypted copy, remove the old copy after validating the new one; pairing and recording history do not migrate. Keep the codes and `/tokens/homekit` private; deleting the state requires re-pairing.
+4. Open each camera in Apple Home and check its snapshot, live video, and audio (if `ENABLE_AUDIO=true`). Restart the container and verify the paired cameras reconnect. In **Home Settings → Home Hubs & Bridges**, check that the HomePod mini is connected.
+
+### HomeKit Secure Video (optional)
+
+Set `HOMEKIT_RECORDING=true` and `MOTION_API=true` before starting the container. In Apple Home, choose **Stream & Allow Recording** for the camera. The HomePod mini and an eligible iCloud+ plan are required for recording. Trigger motion in front of each camera and verify that a clip appears and plays in the Home app. Recording uses Wyze motion events, so Wyze event detection must be enabled; cloud-event delay can affect the start of a clip. When recording is armed by Apple Home, the bridge keeps an RTSP reader open and transcodes continuously to maintain a short prebuffer. This increases CPU use and is not recommended for battery cameras. Two-way talk is not supported.
+
+On Linux, allow LAN mDNS (UDP 5353), HAP TCP (one port per camera, starting at `51826`, configurable via `HOMEKIT_PORT`), and dynamically allocated SRTP UDP and recording TCP ports between the bridge and Apple devices. Do not forward these ports to the internet. HomeKit reads the existing loopback RTSP listener on `127.0.0.1:8554` without changing external RTSP credentials.
+
 ## What's Changed in v2.10.3
 
 - FIX: Increased `MTX_WRITEQUEUESIZE` to prevent issues with higher bitrates.
