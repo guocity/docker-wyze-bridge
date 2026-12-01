@@ -1,20 +1,41 @@
 import asyncio
 import base64
 import ipaddress
+import os
 from contextlib import suppress
 from urllib.parse import quote
 
 RESOLUTIONS = ((1920, 1080, 30), (1280, 720, 30), (640, 360, 30), (320, 240, 15))
+RESOLUTION_SIZES = frozenset((w, h) for w, h, _ in RESOLUTIONS)
 PROFILES = ("baseline", "main", "high")
 LEVELS = ("3.1", "3.2", "4.0")
+VIDEO_CODECS = ("libx264", "h264_v4l2m2m")
 FRAGMENT_SECONDS = 4
+
+
+def supported_resolutions(max_fps=None):
+    if max_fps is None:
+        return RESOLUTIONS
+    cap = max(5, min(int(max_fps), 30))
+    return tuple((w, h, min(fps, cap)) for w, h, fps in RESOLUTIONS)
+
+
+def rtsp_port():
+    address = (os.getenv("MTX_RTSPADDRESS") or ":8554").strip()
+    port_str = address.rsplit(":", 1)[-1]
+    if port_str.isdigit():
+        port = int(port_str)
+        if 1 <= port <= 65535:
+            return port
+    return 8554
 
 
 def rtsp_input(uri):
     return [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+        "-fflags", "+nobuffer", "-flags", "+low_delay",
         "-rtsp_transport", "tcp", "-timeout", "35000000",
-        "-i", f"rtsp://127.0.0.1:8554/{quote(uri, safe='')}",
+        "-i", f"rtsp://127.0.0.1:{rtsp_port()}/{quote(uri, safe='')}",
     ]
 
 
@@ -25,12 +46,23 @@ def scale(width, height):
     )
 
 
-def video_options(size, profile, level, bitrate, keyframes):
+def video_options(size, profile, level, bitrate, keyframes, codec="libx264", threads=2):
+    if codec not in VIDEO_CODECS:
+        raise ValueError(f"Unsupported HomeKit video codec: {codec}")
     width, height, fps = size
+    threads = max(1, min(int(threads), 8))
+    if codec == "h264_v4l2m2m":
+        return [
+            "-map", "0:v:0", "-c:v", "h264_v4l2m2m",
+            "-num_output_buffers", "32", "-num_capture_buffers", "16",
+            "-pix_fmt", "yuv420p", "-vf", scale(width, height),
+            "-r", str(fps), "-b:v", f"{bitrate}k", "-maxrate", f"{bitrate}k",
+            "-bufsize", f"{bitrate * 2}k", "-g", str(keyframes),
+        ]
     x264 = {"baseline": "cabac=0:8x8dct=0", "main": "cabac=1:8x8dct=0", "high": "cabac=1:8x8dct=1"}
     return [
         "-map", "0:v:0", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-        "-threads", "2", "-pix_fmt", "yuv420p", "-profile:v", profile, "-level:v", level,
+        "-threads", str(threads), "-pix_fmt", "yuv420p", "-profile:v", profile, "-level:v", level,
         "-x264-params", x264[profile], "-vf", scale(width, height), "-r", str(fps), "-b:v", f"{bitrate}k",
         "-maxrate", f"{bitrate}k", "-bufsize", f"{bitrate * 2}k", "-g", str(keyframes),
         "-sc_threshold", "0",
@@ -55,9 +87,9 @@ def rtp_output(config, media, mtu, local_port):
     ]
 
 
-def live_command(uri, config, audio):
+def live_command(uri, config, audio, video_codec="libx264", threads=2):
     size = tuple(config[key] for key in ("width", "height", "fps"))
-    if size not in RESOLUTIONS:
+    if (size[0], size[1]) not in RESOLUTION_SIZES or not 1 <= size[2] <= 30:
         raise ValueError("Unsupported HomeKit resolution")
     profile = PROFILES[config["v_profile_id"][0]]
     level = LEVELS[config["v_level"][0]]
@@ -65,7 +97,7 @@ def live_command(uri, config, audio):
     mtu = max(256, min(int.from_bytes(config.get("v_max_mtu") or b"", "little") or 1200, 1378))
     command = rtsp_input(uri)
     send_audio = audio and config.get("a_codec") == b"\x03"
-    command += video_options(size, profile, level, bitrate, size[2] * 2)
+    command += video_options(size, profile, level, bitrate, size[2] * 2, codec=video_codec, threads=threads)
     command += ["-an", "-sn", "-dn"] + rtp_output(config, "v", mtu, config["local_video_port"])
     if send_audio:
         bitrate = max(16, min(config["a_max_bitrate"], 128))
@@ -79,22 +111,31 @@ def live_command(uri, config, audio):
     return command
 
 
-def recording_command(uri, config, audio):
+def recording_command(uri, config, audio, copy_video=False, video_codec="libx264", threads=2):
     video = config.video
     attributes = video.attributes[0]
     size = (attributes.width, attributes.height, attributes.frame_rate)
-    if size not in RESOLUTIONS or video.codec_type != 0:
+    if (size[0], size[1]) not in RESOLUTION_SIZES or not 1 <= size[2] <= 30 or video.codec_type != 0:
         raise ValueError("Unsupported HomeKit recording video configuration")
     if not isinstance(video.profile, int) or not isinstance(video.level, int):
         raise ValueError("Expected a single HomeKit recording profile and level")
-    command = rtsp_input(uri) + video_options(
-        size, PROFILES[video.profile], LEVELS[video.level],
-        max(64, min(video.bitrate_kbps, 6000)), size[2] * FRAGMENT_SECONDS,
-    )
+    containers = getattr(config.recording, "media_containers", None) or ()
+    fragment_ms = containers[0].fragment_length_ms if containers else FRAGMENT_SECONDS * 1000
+    fragment_seconds = max(1, min(round(fragment_ms / 1000), 10))
+    command = rtsp_input(uri)
+    if copy_video:
+        command += ["-map", "0:v:0", "-c:v", "copy"]
+    else:
+        command += video_options(
+            size, PROFILES[video.profile], LEVELS[video.level],
+            max(64, min(video.bitrate_kbps, 6000)), size[2] * fragment_seconds,
+            codec=video_codec, threads=threads,
+        )
     if audio:
         if config.audio.codec_type != 0 or config.audio.sample_rate != 3:
             raise ValueError("Unsupported HomeKit recording audio configuration")
-        command += ["-map", "0:a:0?", "-c:a", "aac", "-ac", "1", "-ar", "32000", "-b:a", "64k"]
+        audio_bitrate = max(16, min(config.audio.max_audio_bitrate_kbps or 64, 128))
+        command += ["-map", "0:a:0?", "-c:a", "aac", "-ac", "1", "-ar", "32000", "-b:a", f"{audio_bitrate}k"]
     else:
         command += ["-an"]
     return command + [

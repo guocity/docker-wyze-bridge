@@ -35,11 +35,16 @@ class WyzeBridge(Thread):
             if recording and not config.MOTION:
                 logger.warning("[HomeKit] HOMEKIT_RECORDING requires MOTION_API; publishing live cameras only")
             try:
+                max_fps_env = (getenv("HOMEKIT_MAX_FPS") or "").strip()
                 self.homekit = HomeKitServer(
                     getenv("HOMEKIT_IP") or config.BRIDGE_IP,
                     Path(config.TOKEN_PATH) / "homekit",
                     int(getenv("HOMEKIT_PORT", "51826")),
                     recording and config.MOTION,
+                    copy_recording=env_bool("HOMEKIT_RECORDING_COPY", style="bool"),
+                    video_codec=(getenv("HOMEKIT_VIDEO_CODEC") or "libx264").strip().lower(),
+                    ffmpeg_threads=int(getenv("HOMEKIT_FFMPEG_THREADS", "2")),
+                    max_fps=int(max_fps_env) if max_fps_env else None,
                 )
             except (TypeError, ValueError) as exc:
                 logger.error("[HomeKit] Invalid configuration: %s", exc)
@@ -128,6 +133,9 @@ class WyzeBridge(Thread):
 
     def clean_up(self, *_):
         """Stop all streams and clean up before shutdown."""
+        if self.streams.stop_flag:
+            sys.exit(0)
+        self.streams.stop_flag = True
         self._stop_services()
         logger.info("👋 goodbye!")
         sys.exit(0)

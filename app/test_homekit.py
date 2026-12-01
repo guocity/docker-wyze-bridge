@@ -5,7 +5,7 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -14,12 +14,14 @@ from pyhap import tlv
 from pyhap.accessory_driver import AccessoryDriver
 from pyhap.camera import SETUP_ADDR_INFO, SETUP_STATUS, SETUP_TYPES
 from pyhap.hksv_recording import (
-    AudioCodecConfiguration, SelectedRecordingConfiguration,
+    AudioCodecConfiguration, MediaContainerConfiguration, SelectedRecordingConfiguration,
     SupportedRecordingConfiguration, VideoAttributes, VideoCodecConfiguration, VideoCodecType,
 )
 
 from wyzebridge.homekit import HomeKitServer, WyzeHomeKitCamera
-from wyzebridge.homekit_media import live_command, recording_command, stop_process
+from wyzebridge.homekit_media import (
+    live_command, recording_command, stop_process, supported_resolutions,
+)
 
 KEY = base64.b64encode(bytes(30)).decode()
 
@@ -64,6 +66,30 @@ class MediaTests(unittest.TestCase):
         self.assertTrue(command[-1].endswith("pipe:1"))
         self.assertNotIn("aac", command)
         self.assertIn("aac", recording_command("front", recording_selection(), True))
+
+    def test_pi4_copy_codec_fps_and_rtsp_port_options(self):
+        copy_cmd = recording_command("front", recording_selection(), False, copy_video=True)
+        self.assertEqual(copy_cmd[copy_cmd.index("-c:v") + 1], "copy")
+        self.assertNotIn("libx264", copy_cmd)
+
+        v4l2_cmd = recording_command(
+            "front", recording_selection(), False, copy_video=False, video_codec="h264_v4l2m2m",
+        )
+        self.assertEqual(v4l2_cmd[v4l2_cmd.index("-c:v") + 1], "h264_v4l2m2m")
+        self.assertNotIn("-x264-params", v4l2_cmd)
+
+        custom = SelectedRecordingConfiguration(
+            SupportedRecordingConfiguration(media_containers=[MediaContainerConfiguration(fragment_length_ms=2000)]),
+            VideoCodecConfiguration(VideoCodecType.H264, 1, 2, 700, 2000, [VideoAttributes(640, 360, 20)]),
+            AudioCodecConfiguration(max_audio_bitrate_kbps=32),
+        )
+        with patch.dict("os.environ", {"MTX_RTSPADDRESS": "0.0.0.0:9554"}):
+            custom_cmd = recording_command("front", custom, True, threads=1)
+        self.assertIn("rtsp://127.0.0.1:9554/front", custom_cmd)
+        self.assertEqual(custom_cmd[custom_cmd.index("-g") + 1], "40")
+        self.assertEqual(custom_cmd[custom_cmd.index("-b:a") + 1], "32k")
+        self.assertEqual(custom_cmd[custom_cmd.index("-threads") + 1], "1")
+        self.assertEqual(supported_resolutions(20), ((1920, 1080, 20), (1280, 720, 20), (640, 360, 20), (320, 240, 15)))
 
     def test_auxiliary_and_disabled_paths_are_not_exposed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -144,8 +170,13 @@ class AccessoryTests(unittest.IsolatedAsyncioTestCase):
             try:
                 self.assertGreater(camera.recording_transport_port, 0)
                 self.assertIsNotNone(camera.get_service("CameraRecordingManagement"))
+                now = time()
                 camera.initialization = b"initialization"
-                camera.fragments.extend([(1, b"older"), (2, b"prebuffer"), (3, b"latest")])
+                camera.fragments.extend([
+                    (1, now - 12, b"older"),
+                    (2, now - 8, b"prebuffer"),
+                    (3, now - 4, b"latest"),
+                ])
                 camera.motion = True
                 camera.last_motion = monotonic()
                 clip = camera.handle_recording_stream(1)
@@ -160,6 +191,64 @@ class AccessoryTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await camera.stop()
             self.assertIsNone(camera.recording_transport_port)
+
+    async def test_delayed_cloud_motion_rewinds_prebuffer_and_generation_rollover_ends_clip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, camera = self.make_accessory(Path(tmp) / "state", True)
+            now = time()
+            camera.initialization = b"init"
+            camera.fragments.extend([
+                (1, now - 28, b"frag1"),
+                (2, now - 24, b"frag2"),
+                (3, now - 20, b"frag3"),
+                (4, now - 16, b"frag4"),
+                (5, now - 12, b"frag5"),
+            ])
+            # Cloud event started 24s ago (would have been dropped by old 20s cutoff)
+            camera.last_seen_motion_ts = now - 24
+            camera.motion = True
+            camera.last_motion = monotonic()
+            clip = camera.handle_recording_stream(2)
+            self.assertEqual((await anext(clip)).data, b"init")
+            # Rewinds to >= target_ts (now - 28) -> frag1
+            self.assertEqual((await anext(clip)).data, b"frag1")
+            camera.recording_generation += 1
+            end = await anext(clip)
+            self.assertEqual(end.data, b"")
+            self.assertTrue(end.is_last)
+            await clip.aclose()
+
+    async def test_monitor_recording_triggers_delayed_motion_and_backs_off_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, camera = self.make_accessory(Path(tmp) / "state", True)
+            camera.get_service("CameraRecordingManagement").get_characteristic("Active").set_value(
+                1, should_notify=False,
+            )
+            camera._selected_recording_config = recording_selection()
+            camera.stream.motion_ts = time() - 25
+
+            starts = 0
+
+            async def failing_buffer(*_args):
+                nonlocal starts
+                starts += 1
+
+            real_sleep = asyncio.sleep
+
+            async def fast_sleep(_delay):
+                await real_sleep(0)
+
+            with patch.object(camera, "_buffer_recording", side_effect=failing_buffer), \
+                 patch("wyzebridge.homekit.asyncio.sleep", side_effect=fast_sleep):
+                task = asyncio.create_task(camera._monitor_recording())
+                for _ in range(5):
+                    await real_sleep(0)
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+            self.assertTrue(camera.motion)
+            self.assertEqual(starts, 1)
+            self.assertGreaterEqual(camera.recorder_backoff, 2.0)
 
     async def test_snapshot_is_cached_and_camera_off_disables_it(self):
         with tempfile.TemporaryDirectory() as tmp:

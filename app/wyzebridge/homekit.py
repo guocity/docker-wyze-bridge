@@ -22,27 +22,41 @@ from zeroconf import IPVersion
 from zeroconf.asyncio import AsyncZeroconf
 
 from wyzebridge.homekit_media import (
-    FRAGMENT_SECONDS, RESOLUTIONS, live_command, recording_command, rtsp_input,
-    scale, stop_process,
+    FRAGMENT_SECONDS, VIDEO_CODECS, live_command, recording_command, rtsp_input,
+    scale, stop_process, supported_resolutions,
 )
 
 logger = logging.getLogger("WyzeBridge")
 PIPE = asyncio.subprocess.PIPE
 DEVNULL = asyncio.subprocess.DEVNULL
+MOTION_HOLD_SECONDS = 15
+MOTION_MAX_AGE_SECONDS = 45
+RECORDER_BACKOFF_INITIAL = 2.0
+RECORDER_BACKOFF_MAX = 30.0
 
 
 class WyzeHomeKitCamera(Camera):
-    def __init__(self, driver, stream, address, recording):
+    def __init__(
+        self, driver, stream, address, recording,
+        copy_recording=False, video_codec="libx264", ffmpeg_threads=2, max_fps=None,
+    ):
         self.stream = stream
+        self.copy_recording = bool(copy_recording)
+        self.video_codec = video_codec
+        self.ffmpeg_threads = max(1, min(int(ffmpeg_threads), 8))
         self.monitor = None
         self.recorder = None
         self.recording_generation = 0
         self.recording_changed = asyncio.Event()
-        self.fragments = deque(maxlen=6)
+        self.fragments = deque(maxlen=12)
         self.initialization = b""
         self.sequence = 0
         self.motion = False
         self.last_motion = 0.0
+        self.last_seen_motion_ts = 0.0
+        self.motion_until = 0.0
+        self.recorder_backoff = 0.0
+        self.next_recorder_start = 0.0
         self.shutting_down = False
         self.live_lock = asyncio.Lock()
         self.snapshot_lock = Lock()
@@ -53,7 +67,7 @@ class WyzeHomeKitCamera(Camera):
             "stream_count": 2,
             "video": {
                 "codec": {"profiles": [b"\x00", b"\x01", b"\x02"], "levels": [b"\x02"]},
-                "resolutions": RESOLUTIONS,
+                "resolutions": supported_resolutions(max_fps),
             },
             "audio": {"codecs": [{"type": "OPUS", "samplerate": 24}]},
             "recording": recording,
@@ -79,6 +93,7 @@ class WyzeHomeKitCamera(Camera):
         async with self.live_lock:
             for session in tuple(self.sessions.values()):
                 await self._stop_live(session)
+                self.sessions.pop(session["id"], None)
                 self.set_streaming_available(session["stream_idx"])
 
     def setup_message(self):
@@ -144,7 +159,10 @@ class WyzeHomeKitCamera(Camera):
             session_info["starting"] = True
             self._release_ports(session_info)
             try:
-                command = live_command(self.stream.uri, config, self.stream.options.audio)
+                command = live_command(
+                    self.stream.uri, config, self.stream.options.audio,
+                    video_codec=self.video_codec, threads=self.ffmpeg_threads,
+                )
                 await self._stop_live(session_info)
                 process = await asyncio.create_subprocess_exec(*command, stdout=DEVNULL, stderr=DEVNULL)
             except (OSError, ValueError, KeyError, IndexError) as exc:
@@ -212,14 +230,34 @@ class WyzeHomeKitCamera(Camera):
                 settings = None
                 if self.recording_active and self.homekit_camera_active and self.stream.enabled and selection:
                     settings = (selection, self.recording_audio_active and self.stream.options.audio)
-                if settings != previous or (settings and self.recorder and self.recorder.done()):
+                now_mono = monotonic()
+                if settings != previous:
                     await self._stop_recorder()
                     previous = settings
+                    self.recorder_backoff = 0.0
+                    self.next_recorder_start = 0.0
                     if settings:
                         self.recorder = asyncio.create_task(self._buffer_recording(*settings))
-                detected = bool(settings and time() - self.stream.motion_ts < 20)
+                elif settings:
+                    if self.recorder and self.recorder.done():
+                        await self._stop_recorder()
+                        self.recorder_backoff = (
+                            RECORDER_BACKOFF_INITIAL
+                            if self.recorder_backoff <= 0
+                            else min(self.recorder_backoff * 2, RECORDER_BACKOFF_MAX)
+                        )
+                        self.next_recorder_start = now_mono + self.recorder_backoff
+                    if self.recorder is None and now_mono >= self.next_recorder_start:
+                        self.recorder = asyncio.create_task(self._buffer_recording(*settings))
+                now_wall = time()
+                motion_ts = self.stream.motion_ts
+                if settings and motion_ts > self.last_seen_motion_ts and now_wall - motion_ts < MOTION_MAX_AGE_SECONDS:
+                    self.last_seen_motion_ts = motion_ts
+                    self.last_motion = now_mono
+                    self.motion_until = max(self.motion_until, now_mono + MOTION_HOLD_SECONDS)
+                detected = bool(settings and now_mono < self.motion_until)
                 if detected:
-                    self.last_motion = monotonic()
+                    self.last_motion = now_mono
                 if self.motion != detected:
                     self.motion = detected
                     self.set_motion_detected(detected)
@@ -240,9 +278,13 @@ class WyzeHomeKitCamera(Camera):
     async def _buffer_recording(self, selection, audio):
         process = None
         try:
-            process = await asyncio.create_subprocess_exec(
-                *recording_command(self.stream.uri, selection, audio), stdout=PIPE, stderr=DEVNULL,
+            command = recording_command(
+                self.stream.uri, selection, audio,
+                copy_video=self.copy_recording,
+                video_codec=self.video_codec,
+                threads=self.ffmpeg_threads,
             )
+            process = await asyncio.create_subprocess_exec(*command, stdout=PIPE, stderr=DEVNULL)
             packets = fmp4_recording_packets(process.stdout)
             while True:
                 packet = await asyncio.wait_for(anext(packets), 40)
@@ -251,8 +293,9 @@ class WyzeHomeKitCamera(Camera):
                 if not self.initialization:
                     self.initialization = packet.data
                 else:
+                    self.recorder_backoff = 0.0
                     self.sequence += 1
-                    self.fragments.append((self.sequence, packet.data))
+                    self.fragments.append((self.sequence, time(), packet.data))
                 self.recording_changed.set()
         except (OSError, ValueError, IndexError, asyncio.TimeoutError, StopAsyncIteration) as exc:
             logger.warning("[HomeKit] %s: recording source interrupted (%s)", self.display_name, type(exc).__name__)
@@ -261,6 +304,17 @@ class WyzeHomeKitCamera(Camera):
                 await stop_process(process)
             self.recording_changed.set()
 
+    def _prebuffer_start_sequence(self):
+        fragments = tuple(self.fragments)
+        if not fragments:
+            return None
+        if self.last_seen_motion_ts:
+            target_ts = self.last_seen_motion_ts - FRAGMENT_SECONDS
+            chosen = next((num for num, ts, _ in fragments if ts >= target_ts), fragments[-1][0])
+            fallback = fragments[-min(2, len(fragments))][0]
+            return min(chosen, fallback) - 1
+        return fragments[-min(2, len(fragments))][0] - 1
+
     async def handle_recording_stream(self, stream_id):
         generation = self.recording_generation
         deadline = monotonic() + 120
@@ -268,10 +322,10 @@ class WyzeHomeKitCamera(Camera):
         while generation == self.recording_generation and monotonic() < deadline:
             self.recording_changed.clear()
             if self.initialization and self.fragments and sequence is None:
-                sequence = self.fragments[-min(2, len(self.fragments))][0] - 1
+                sequence = self._prebuffer_start_sequence()
                 yield RecordingPacket(self.initialization)
             if sequence is not None:
-                for number, data in tuple(self.fragments):
+                for number, _, data in tuple(self.fragments):
                     if number <= sequence:
                         continue
                     if generation != self.recording_generation or number != sequence + 1:
@@ -299,16 +353,25 @@ class WyzeHomeKitCamera(Camera):
 
 
 class HomeKitServer:
-    def __init__(self, address, state_dir, base_port, recording):
+    def __init__(
+        self, address, state_dir, base_port, recording,
+        copy_recording=False, video_codec="libx264", ffmpeg_threads=2, max_fps=None,
+    ):
         ip = IPv4Address(address)
         if ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local:
             raise ValueError("HOMEKIT_IP must be the host's LAN IPv4 address")
         if not 1024 <= base_port <= 65535:
             raise ValueError("HOMEKIT_PORT must be between 1024 and 65535")
+        if video_codec not in VIDEO_CODECS:
+            raise ValueError(f"HOMEKIT_VIDEO_CODEC must be one of {', '.join(VIDEO_CODECS)}")
         self.address = str(ip)
         self.state_dir = Path(state_dir)
         self.base_port = base_port
         self.recording = recording
+        self.copy_recording = bool(copy_recording)
+        self.video_codec = video_codec
+        self.ffmpeg_threads = max(1, min(int(ffmpeg_threads), 8))
+        self.max_fps = max_fps
         self.thread = None
         self.loop = None
         self.shutdown = None
@@ -345,7 +408,13 @@ class HomeKitServer:
                         listen_address=self.address, port=port, persist_file=str(state),
                         async_zeroconf_instance=AsyncZeroconf(interfaces=[self.address], ip_version=IPVersion.V4Only),
                     )
-                    accessory = WyzeHomeKitCamera(driver, stream, self.address, self.recording)
+                    accessory = WyzeHomeKitCamera(
+                        driver, stream, self.address, self.recording,
+                        copy_recording=self.copy_recording,
+                        video_codec=self.video_codec,
+                        ffmpeg_threads=self.ffmpeg_threads,
+                        max_fps=self.max_fps,
+                    )
                     driver.add_accessory(accessory)
                     await driver.async_start()
                     drivers.append(driver)
@@ -355,6 +424,9 @@ class HomeKitServer:
                     if driver:
                         if driver.http_server.server is not None:
                             driver.http_server.async_stop()
+                        if driver.mdns_service_info is not None:
+                            with suppress(Exception):
+                                await driver.advertiser.async_unregister_service(driver.mdns_service_info)
                         await driver.advertiser.async_close()
             await self.shutdown.wait()
         finally:

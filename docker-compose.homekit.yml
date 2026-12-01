@@ -7,16 +7,32 @@ services:
         restart: unless-stopped
         network_mode: host
         stop_grace_period: 25s
+        mem_limit: 2g
+        memswap_limit: 2g
+        # Optional: uncomment on Raspberry Pi 4 with HOMEKIT_VIDEO_CODEC=h264_v4l2m2m
+        # devices:
+        #     - /dev/video11:/dev/video11
         environment:
             HOMEKIT: 'true'
             HOMEKIT_IP: ${HOMEKIT_IP:?Set HOMEKIT_IP to the Linux host LAN IPv4 address}
             HOMEKIT_PORT: ${HOMEKIT_PORT:-51826}
             HOMEKIT_RECORDING: ${HOMEKIT_RECORDING:-false}
+            HOMEKIT_RECORDING_COPY: ${HOMEKIT_RECORDING_COPY:-true}
+            HOMEKIT_VIDEO_CODEC: ${HOMEKIT_VIDEO_CODEC:-libx264}
+            HOMEKIT_FFMPEG_THREADS: ${HOMEKIT_FFMPEG_THREADS:-2}
+            HOMEKIT_MAX_FPS: ${HOMEKIT_MAX_FPS:-20}
             MOTION_API: ${MOTION_API:-false}
             ENABLE_AUDIO: ${ENABLE_AUDIO:-false}
             WYZE_EMAIL: ${WYZE_EMAIL:-}
             WYZE_PASSWORD: ${WYZE_PASSWORD:-}
             API_ID: ${API_ID:-}
             API_KEY: ${API_KEY:-}
+        tmpfs:
+            - /tmp:size=128m
         volumes:
             - ./tokens:/tokens
+        logging:
+            driver: json-file
+            options:
+                max-size: '10m'
+                max-file: '3'
