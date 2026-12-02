@@ -1,0 +1,85 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { Service } from '@homebridge/hap-nodejs';
+import { makeCamera, relaySources, validateConfig } from './bridge.mjs';
+import { createMotionDetector, probeVideo, tierArguments, tiersFor } from './media.mjs';
+
+const rtsp = 'rtsp://127.0.0.1:8554/camera';
+const camera = { id: 'yard', name: 'Yard Camera', rtsp };
+
+test('rejects ambiguous camera sources, duplicate IDs and overlapping ports', () => {
+  assert.throws(() => validateConfig({ cameras: [{ ...camera, wyze: 'Yard' }] }), /either wyze or rtsp/);
+  assert.throws(() => validateConfig({ cameras: [camera, camera] }), /unique/);
+  assert.throws(() => validateConfig({ cameras: [camera], hapPort: 18554 }), /overlaps/);
+  assert.throws(() => validateConfig({ cameras: [{ ...camera, rtsp: 'exec:script' }] }), /valid RTSP URL/);
+});
+
+test('uses discovered DTLS Wyze sources and supports native camera RTSP', () => {
+  const wyze = { id: 'front', name: 'Front Camera', wyze: 'Front' };
+  const source = { name: 'Front', dtls: true, url: 'wyze://192.168.1.8?uid=test&dtls=true' };
+  assert.deepEqual(relaySources([camera, wyze], [source]), { yard: rtsp, front: source.url });
+  assert.throws(() => relaySources([wyze], []), /found 0/);
+  assert.throws(() => relaySources([wyze], [source, source]), /found 2/);
+  assert.throws(() => relaySources([wyze], [{ ...source, dtls: false }]), /DTLS/);
+  const web = { ...wyze, transport: 'webrtc' };
+  assert.deepEqual(relaySources([web], [{ ...source, dtls: false, url: `${source.url}&mac=aabbccddeeff` }]),
+    { front: 'aabbccddeeff' });
+});
+
+test('uses the required tiers, VideoToolbox and shared Opus audio', () => {
+  const tiers = tiersFor('1440p');
+  assert.deepEqual(tiers.map(tier => [tier.width, tier.height, tier.frameRate]), [
+    [2560, 1440, 30], [1920, 1080, 30], [640, 360, 15],
+  ]);
+  assert.equal(tiersFor('1080p')[1].height, 720);
+  const args = tierArguments(rtsp, { ...tiers[0], sound: true }, true);
+  assert.ok(args.includes('videotoolbox_vld'));
+  assert.ok(args.includes('hevc_videotoolbox'));
+  assert.equal(args[args.indexOf('-allow_sw') + 1], '0');
+  assert.ok(args.includes('libopus'));
+  assert.ok(tierArguments(rtsp, { ...tiers[0], sound: true }, false).includes('anullsrc=r=48000:cl=mono'));
+  assert.ok(!tierArguments(rtsp, tiers[1], true).includes('libopus'));
+});
+
+test('retries a failed initial stream probe when requested', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'mac-wyze-probe-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const ffprobe = join(directory, 'ffprobe');
+  const marker = JSON.stringify(join(directory, 'started'));
+  await writeFile(ffprobe, `#!/usr/bin/env node
+const { existsSync, writeFileSync } = require('node:fs');
+if (!existsSync(${marker})) {
+  writeFileSync(${marker}, '');
+  process.exit(1);
+}
+console.log(JSON.stringify({ streams: [{ codec_type: 'video', codec_name: 'h264', width: 2560, height: 1440 }] }));
+`, { mode: 0o700 });
+  let retries = 0;
+  const video = await probeVideo(ffprobe, rtsp, tiersFor('1440p')[0], undefined, () => retries++);
+  assert.equal(retries, 1);
+  assert.deepEqual([video.width, video.height], [2560, 1440]);
+});
+
+test('ignores a single changed frame and holds motion across quiet frames', () => {
+  const motion = createMotionDetector({ threshold: 0.25, holdMs: 2000 });
+  const black = Buffer.alloc(8);
+  const white = Buffer.alloc(8, 255);
+  assert.equal(motion(black, 10), false);
+  assert.equal(motion(white, 250), false);
+  assert.equal(motion(black, 500), true);
+  assert.equal(motion(black, 2499), true);
+  assert.equal(motion(black, 2500), false);
+});
+
+test('advertises modern RTP, WebRTC, motion and CMAF provisioning', () => {
+  const { cameras: [configured] } = validateConfig({ cameras: [camera] });
+  const { accessory } = makeCamera({ camera: configured, identity: { username: '02:00:00:00:00:01' },
+    source: rtsp, ffmpeg: 'ffmpeg', log: () => {} });
+  for (const service of [Service.CameraMultiTierRTPStreamManagement, Service.CameraWebRTCStreamManagement,
+    Service.MotionSensor, Service.CameraBufferManagement, Service.CameraClientCertificateManagement]) {
+    assert.ok(accessory.getService(service), service.name);
+  }
+});

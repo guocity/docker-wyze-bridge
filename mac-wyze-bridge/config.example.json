@@ -1,0 +1,14 @@
+{
+  "bind": "en0",
+  "hapPort": 51950,
+  "rtspPort": 18554,
+  "cameras": [
+    {
+      "id": "front-door",
+      "name": "Front Door",
+      "wyze": "Front Door",
+      "transport": "webrtc",
+      "resolution": "1440p"
+    }
+  ]
+}
