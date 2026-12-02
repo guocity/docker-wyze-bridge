@@ -49,12 +49,12 @@ const rtspInput = (source, audio = true, fast = true) => [
   '-allowed_media_types', audio ? 'video+audio' : 'video', '-i', source,
 ];
 
-export async function probeVideo(ffprobe, source, tier, signal, onRetry) {
+export async function probeVideo(ffprobe, source, tier, signal, onRetry, fast = true) {
   const options = { timeout: 16_000, signal };
   async function readStreams(fast) {
     const { stdout } = await exec(ffprobe, [
       '-v', 'error', ...rtspInput(source, true, fast),
-      '-show_entries', 'stream=codec_type,codec_name,width,height,avg_frame_rate', '-of', 'json',
+      '-show_entries', 'stream=codec_type,codec_name,width,height,avg_frame_rate,sample_rate', '-of', 'json',
     ], options);
     const streams = JSON.parse(stdout).streams ?? [];
     return { fast, streams, video: streams.find(stream => stream.codec_type === 'video') };
@@ -62,7 +62,7 @@ export async function probeVideo(ffprobe, source, tier, signal, onRetry) {
 
   let result;
   try {
-    result = await readStreams(true);
+    result = await readStreams(fast);
   } catch (error) {
     if (!onRetry || signal?.aborted || !(Number.isInteger(error.code) || error.killed)) throw error;
     onRetry();
@@ -83,12 +83,14 @@ export async function probeVideo(ffprobe, source, tier, signal, onRetry) {
     throw new Error(`Source delivers ${video.width}×${video.height}. The selected tier requires at least ${tier.width}×${tier.height} (16:9).`);
   }
   const [frames, seconds] = video.avg_frame_rate?.split('/').map(Number) ?? [];
+  const audio = streams.find(stream => stream.codec_type === 'audio');
   return { codec: video.codec_name, width: video.width, height: video.height,
-    fps: seconds ? frames / seconds : 0, audio: streams.some(stream => stream.codec_type === 'audio') };
+    fps: seconds ? frames / seconds : 0, audio: Boolean(audio), audioRate: Number(audio?.sample_rate) || undefined };
 }
 
 export function tierArguments(source, tier, audio, video, preview = false, fast = true) {
   const includeAudio = Boolean(tier.sound);
+  const opusRate = [8000, 12000, 16000, 24000].includes(video?.audioRate) ? video.audioRate : 48000;
   const silence = includeAudio && !audio;
   const tierFilter = video?.width === tier.width && video?.height === tier.height
     ? `fps=${tier.frameRate}` : `fps=${tier.frameRate},scale_vt=w=${tier.width}:h=${tier.height}`;
@@ -104,11 +106,12 @@ export function tierArguments(source, tier, audio, video, preview = false, fast 
     '-tag:v', 'hvc1', '-g', String(tier.frameRate),
     '-b:v', `${tier.bitrate}k`, '-maxrate', `${tier.peakBitrate}k`, '-bufsize', `${tier.peakBitrate}k`,
     ...(includeAudio ? [
-      '-map', silence ? '1:a:0' : '0:a:0', '-c:a', 'libopus', '-ar', '48000', '-ac', '1',
+      '-map', silence ? '1:a:0' : '0:a:0', '-c:a', 'libopus', '-ar', String(opusRate), '-ac', '1',
       '-b:a', '24k', '-frame_duration', '20', '-application', 'voip', '-compression_level', '3',
       ...(silence ? ['-shortest'] : []),
     ] : []),
-    '-write_prft', 'wallclock', '-movflags', '+empty_moov+default_base_moof',
+    // A missing microphone packet must not hold queued pictures past HomeKit's silence limit.
+    '-max_interleave_delta', '250000', '-write_prft', 'wallclock', '-movflags', '+empty_moov+default_base_moof',
     '-frag_duration', '100000', '-flush_packets', '1', '-f', 'mp4', 'pipe:1',
     ...(preview ? ['-map', '[motion]', ...motionOutput, 'pipe:3'] : []),
   ];
@@ -217,7 +220,8 @@ export function createMotionDetector({ threshold = 0.04, holdMs = 12_000 } = {})
       consecutive = different / frame.length >= threshold ? consecutive + 1 : 0;
       if (consecutive >= 2) until = now + holdMs;
     }
-    previous = Buffer.from(frame);
+    if (previous?.length !== frame.length) previous = Buffer.allocUnsafe(frame.length);
+    previous.set(frame);
     return now < until;
   };
 }
@@ -250,6 +254,7 @@ export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, s
   let standaloneStarted = 0;
   let standaloneFrame = 0;
   let fastStandalone = true;
+  let probeFailures = 0;
   let retiringStandalone;
   let sharedFeed;
   let candidate;
@@ -276,6 +281,7 @@ export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, s
 
   function onFrame(frame) {
     lastFrame = Date.now();
+    probeFailures = 0;
     if (!available || recoveryTimer) {
       available = true;
       clearTimeout(recoveryTimer);
@@ -379,9 +385,9 @@ export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, s
     video = undefined;
     candidate = undefined;
     clearTimeout(retryTimer);
-    probe = probeVideo(ffprobe, source, highTier, signal).then(fresh => {
+    probe = probeVideo(ffprobe, source, highTier, signal, undefined, probeFailures === 0).then(fresh => {
       if (signal.aborted) return;
-      if (available && publishedVideo && ['width', 'height', 'codec', 'audio'].some(key => fresh[key] !== publishedVideo[key])) {
+      if (available && publishedVideo && ['width', 'height', 'codec', 'audio', 'audioRate'].some(key => fresh[key] !== publishedVideo[key])) {
         // Existing tiers may have skipped scaling or selected a now-missing audio track.
         available = false;
         moving = false;
@@ -393,7 +399,8 @@ export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, s
     }).catch(error => {
       if (signal.aborted) return;
       recoverFrom(error.stderr?.toString().trim() || error.message);
-      scheduleRetry();
+      const delay = Math.min(30_000, 3000 * 2 ** Math.min(probeFailures++, 4));
+      scheduleRetry(delay);
     }).finally(() => { probe = undefined; });
   }
 

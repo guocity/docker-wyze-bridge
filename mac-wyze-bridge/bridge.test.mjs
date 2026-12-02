@@ -53,6 +53,10 @@ test('uses the required tiers, VideoToolbox and shared Opus audio', () => {
   assert.ok(args.includes('hevc_videotoolbox'));
   assert.equal(args[args.indexOf('-allow_sw') + 1], '0');
   assert.ok(args.includes('libopus'));
+  for (const [audioRate, expected] of [[8000, '8000'], [24000, '24000'], [44100, '48000'], [undefined, '48000']]) {
+    const audioArgs = tierArguments(rtsp, { ...tiers[0], sound: true }, true, { audioRate });
+    assert.equal(audioArgs[audioArgs.indexOf('-ar') + 1], expected);
+  }
   assert.ok(tierArguments(rtsp, { ...tiers[0], sound: true }, false).includes('anullsrc=r=48000:cl=mono'));
   assert.ok(!tierArguments(rtsp, tiers[1], true).includes('libopus'));
 });
