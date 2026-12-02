@@ -66,15 +66,52 @@ The bridge can publish each enabled Wyze camera as a standalone Apple Home camer
 3. Run `docker compose -f docker-compose.homekit.yml logs --tail=200 wyze-bridge` locally for the individual pairing codes. In Apple Home, choose **Add Accessory → More Options**, pick each camera, and enter its code. If Apple Home shows a Scrypted copy, remove the old copy after validating the new one; pairing and recording history do not migrate. Keep the codes and `/tokens/homekit` private; deleting the state requires re-pairing.
 4. Open each camera in Apple Home and check its snapshot, live video, and audio (if `ENABLE_AUDIO=true`). Restart the container and verify the paired cameras reconnect. In **Home Settings → Home Hubs & Bridges**, check that the HomePod mini is connected.
 
+Set `HOMEKIT_WARM_STREAMS=home-garage` in the Compose `.env` to keep that camera's go2rtc video connection open between Apple Home requests. Use comma-separated stream names to warm several cameras, or `true` to warm all of them. Recreate the bridge after changing the setting. A selected camera can return a recent cached snapshot while refreshing it in the background.
+
+`HOMEKIT_FAST_PROBE_CAMERAS` accepts a comma-separated list of cameras for shorter FFmpeg live input analysis. Verify live video and audio after enabling it. Some cameras need the full probe to provide the information FFmpeg needs to start playback.
+
 ### HomeKit Secure Video (optional)
 
 Set `HOMEKIT_RECORDING=true` and `MOTION_API=true` before starting the container. In Apple Home, choose **Stream & Allow Recording** for the camera. The HomePod mini and an eligible iCloud+ plan are required for recording. Trigger motion in front of each camera and verify that a clip appears and plays in the Home app. Enable Wyze event detection on each camera. While Apple Home has recording armed, the bridge keeps one RTSP reader open per camera. It buffers compressed video and optional AAC audio in RAM for about 94 seconds, subject to a 32 MiB limit per camera. A delayed Wyze event can rewind to the motion while its fragments are still buffered. An armed battery camera must keep streaming.
 
-The HomeKit Compose file defaults to `HOMEKIT_RECORDING_COPY=true`, `HOMEKIT_MAX_FPS=15`, and `HOMEKIT_FFMPEG_THREADS=2`. Eligible H.264 recordings use the compressed source directly. Set `HOMEKIT_RECORDING_COPY=false` to transcode all recordings to the hub's selected format. Transcoding starts when the hub requests a clip and reads the same prebuffer. The FPS setting limits advertised rates and transcoded output. Idle go2rtc stream warming is opt-in with `HOMEKIT_WARM_STREAMS=true` for installations that prefer faster cold starts.
+The HomeKit Compose file defaults to `HOMEKIT_RECORDING_COPY=true`, `HOMEKIT_MAX_FPS=15`, and `HOMEKIT_FFMPEG_THREADS=2`. Eligible H.264 recordings use the compressed source directly. Set `HOMEKIT_RECORDING_COPY=false` to transcode all recordings to the hub's selected format. Transcoding starts when the hub requests a clip and reads the same prebuffer. The FPS setting limits advertised rates and transcoded output.
 
-**Experimental native 1440p and 4K recordings.** Set `HOMEKIT_RECORDING_COPY=native` in the Compose environment and recreate the bridge. For each recording, the bridge matches the requesting hub's address to its AirPlay software version and reads the encoded dimensions from the camera's buffered video. A HomePod or Apple TV reporting version 27 or later can receive the original 2560×1440 or 3840×2160 video. H.264 passes through directly. HEVC is repackaged with the Apple-compatible `hvc1` tag. Older or unidentified hubs and requests below 1080p use the standard recording path. Starting a recording logs the hub version, source dimensions, selected dimensions, and delivery mode.
+**Experimental native-resolution test over classic HDS.** `HOMEKIT_RECORDING_COPY=native` lets a HomePod or Apple TV reporting version 27 or later try an original 2560×1440 or 3840×2160 clip when it selects 1080p. A HomePod mini on 27.2.1 rejected a 1440p H.264 test clip, and accepted the 1080p control. For normal classic HomeKit recording, use `HOMEKIT_RECORDING_COPY=true`. The HKSV3 service below advertises native 2K through the new camera protocol.
 
-This mode uses classic HomeKit Data Stream (HDS) recording. Apple Home negotiates up to 1080p. For its 1080p selection the experimental mode sends native-resolution clips, so acceptance depends on the hub. Live viewing still negotiates up to 1080p. After upgrading a hub, trigger motion, open the new clip in Apple Home, and check the dimensions of an exported clip. Set `HOMEKIT_RECORDING_COPY=true` to return to standard recording if clips fail to appear.
+### Native 2K with HomeKit Secure Video 3
+
+The optional `homekit-2k` service uses HAP-NodeJS 2.4's modern camera controller. It advertises 1440p, 1080p, and 360p live tiers and uses Apple's CMAF recording path. Pair its separate camera accessory with an Apple Home on iOS 27 or later and an updated home hub. The standard bridge can continue to serve the original camera during setup. The two accessories have independent Apple Home camera and recording settings.
+
+Select one camera that delivers 2560×1440 RTSP video with audio. A 24 or 30 fps HEVC source can pass through at 1440p. An H.264 source needs a host that can encode 1440p HEVC in real time. The Raspberry Pi 4 has no supported HEVC encoder, and the tested Pi 4 could not perform that conversion in software fast enough. Lower tiers are encoded on demand even when the 1440p tier uses passthrough. Some clients may request those tiers, so the host also needs enough capacity to encode them. Motion is read from the existing bridge API, so enable `MOTION_API` on the bridge for recordings.
+
+For a Linux host with a suitable source or encoder, add `HOMEKIT_2K_CAMERA=office-front` to the existing Compose `.env`. `HOMEKIT_2K_IP` defaults to `HOMEKIT_IP`. For a transcoded source, specify `HOMEKIT_2K_HEVC_ENCODER` as `hevc_nvenc` on a host that grants the container GPU access, or `libx265` on a sufficiently fast CPU. If the bridge requires authentication, set `HOMEKIT_2K_WB_API_KEY` to its bridge API key. Then add the override to your existing Compose files. For example:
+
+```sh
+docker compose -f docker-compose.homekit.yml -f docker-compose.homekit-pi4.yml \
+  -f docker-compose.homekit-2k.yml up -d --build --no-deps homekit-2k
+```
+
+Read the new camera's pairing code from `tokens/homekit-2k/office-front/pairing.json` and keep that directory private. Enable recording for the new camera in Apple Home. Keep the pairing directory across restarts. Tier `1` in the service logs identifies the 1440p live stream and recording. On-demand recording starts when the home hub requests a clip, so the clip does not include the time before the request.
+
+For Pi-hosted H.264 cameras, the service can run on a Mac on the HomePod's LAN and encode with VideoToolbox. Use Node.js 24 and FFmpeg/ffprobe. In one terminal forward the bridge's existing loopback services over SSH:
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes \
+  -L 127.0.0.1:18556:127.0.0.1:8556 \
+  -L 127.0.0.1:11984:127.0.0.1:1984 \
+  -L 127.0.0.1:15000:127.0.0.1:5000 user@raspberry-pi
+```
+
+In another terminal from the checkout, set the Mac's LAN IP and start the sidecar:
+
+```sh
+npm --prefix homekit-2k ci --ignore-scripts
+HOMEKIT_2K_CAMERA=office-front HOMEKIT_2K_IP=192.168.1.51 \
+  HOMEKIT_2K_RTSP_PORT=18556 HOMEKIT_2K_GO2RTC_PORT=11984 HOMEKIT_2K_BRIDGE_PORT=15000 \
+  HOMEKIT_2K_STATE="$PWD/tokens/homekit-2k" node homekit-2k/index.mjs
+```
+
+Both processes need to run while the Mac serves the 2K accessory. The SSH forwards bind to loopback.
 
 ### Raspberry Pi 4 hardware acceleration
 
@@ -87,6 +124,8 @@ COMPOSE_FILE=docker-compose.homekit.yml:docker-compose.homekit-pi4.yml
 Run `docker compose up -d --build` from this checkout. The Pi override uses software decoding and hardware H.264 encoding by default. This combination used less CPU in the Pi 4 benchmark below. To opt into hardware decoding, set `HOMEKIT_H264_HW_DECODE=auto`. For HomeKit live and recording transcodes, this uses hardware decoding only when the recording prebuffer identifies an H.264 source no larger than 1920×1080. The **source** size matters, not the requested output size. Unknown inputs (including live streams without an active prebuffer), HEVC, and larger inputs use software decoding. Video copy and HEVC remux never decode.
 
 With recording audio enabled, the Pi override uses `libfdk_aac` for the continuous prebuffer. Video passthrough does not eliminate this audio work. If using a custom FFmpeg build without `libfdk_aac`, set `HOMEKIT_AAC_ENCODER=aac`.
+
+For cameras that deliver G.711 (PCMU or PCMA), set `HOMEKIT_DEFER_RECORDING_AUDIO` to a comma-separated list of their stream names. Use `true` if all cameras are compatible. The bridge buffers the source audio and encodes AAC when the Home hub requests a clip, reducing background CPU while keeping audio in recordings. Use the default setting for sources that deliver Opus.
 
 If **all** cameras supply compatible H.264 at 1080p or below, set `HOMEKIT_H264_HW_DECODE=1` to also accelerate unknown inputs. Set it to `0` to keep hardware encoding but disable hardware decoding. After changing the setting, run `docker compose up -d` and verify live viewing and recorded playback in Apple Home. The base Compose file alone requires no video devices.
 

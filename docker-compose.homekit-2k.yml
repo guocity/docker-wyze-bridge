@@ -1,0 +1,23 @@
+services:
+    homekit-2k:
+        build: ./homekit-2k
+        restart: unless-stopped
+        network_mode: host
+        depends_on:
+            - wyze-bridge
+        environment:
+            HOMEKIT_2K_CAMERA: ${HOMEKIT_2K_CAMERA:?Set HOMEKIT_2K_CAMERA to one camera stream name}
+            HOMEKIT_2K_IP: ${HOMEKIT_2K_IP:-${HOMEKIT_IP}}
+            HOMEKIT_2K_PORT: ${HOMEKIT_2K_PORT:-51950}
+            HOMEKIT_2K_RTSP_PORT: ${HOMEKIT_2K_RTSP_PORT:-${HOMEKIT_RTSP_PORT:-8556}}
+            HOMEKIT_2K_GO2RTC_PORT: ${HOMEKIT_2K_GO2RTC_PORT:-1984}
+            HOMEKIT_2K_BRIDGE_PORT: ${HOMEKIT_2K_BRIDGE_PORT:-5000}
+            HOMEKIT_2K_WB_API_KEY: ${HOMEKIT_2K_WB_API_KEY:-}
+            HOMEKIT_2K_HEVC_ENCODER: ${HOMEKIT_2K_HEVC_ENCODER:-}
+        volumes:
+            - ./tokens/homekit-2k:/tokens
+        logging:
+            driver: json-file
+            options:
+                max-size: '10m'
+                max-file: '3'

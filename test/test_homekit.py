@@ -49,6 +49,7 @@ def recording_selection():
 
 
 class MediaTests(unittest.TestCase):
+    @patch.dict("os.environ", {"HOMEKIT_FAST_PROBE_CAMERAS": "garage, front#door "})
     def test_command_targets_negotiated_srtp_and_escaped_local_source(self):
         config = dict(address="192.0.2.1", width=640, height=360, fps=30,
                       v_profile_id=b"\x01", v_level=b"\x02", v_max_bitrate=650,
@@ -57,11 +58,24 @@ class MediaTests(unittest.TestCase):
                       a_codec=b"\x03", a_max_bitrate=24, a_packet_time=20,
                       a_payload_type=b"\x6e", a_ssrc=10, a_port=6001, a_srtp_key=KEY,
                       local_audio_port=6201)
-        command = live_command("front#door", config, True)
+        command = live_command("front#door", config, True, threads=1)
         self.assertIn("rtsp://127.0.0.1:8554/front%23door", command)
         self.assertIn("srtp://192.0.2.1:6000?rtcpport=6000&localrtcpport=6200&pkt_size=1024", command)
         self.assertIn("srtp://192.0.2.1:6001?rtcpport=6001&localrtcpport=6201&pkt_size=1200", command)
-        self.assertNotIn("libopus", live_command("front", config, False))
+        probe = command.index("-analyzeduration")
+        self.assertLess(probe, command.index("-i"))
+        self.assertEqual(command[probe + 1:probe + 4], ["500000", "-probesize", "131072"])
+        self.assertEqual(command[command.index("-i") - 2:command.index("-i")], ["-threads", "1"])
+        other_camera = live_command("front", config, False)
+        self.assertNotIn("libopus", other_camera)
+        self.assertNotIn("-analyzeduration", other_camera)
+        self.assertNotIn("-fpsprobesize", other_camera)
+        warmed = live_command("front", config, False, skip_fps_probe=True)
+        fps_probe = warmed.index("-fpsprobesize")
+        self.assertLess(fps_probe, warmed.index("-i"))
+        self.assertEqual(warmed[fps_probe + 1], "0")
+        self.assertNotIn("-analyzeduration", warmed)
+        self.assertNotIn("-analyzeduration", recording_command("front#door", recording_selection(), False))
         config["address"] = "192.0.2.1?localport=22"
         with self.assertRaises(ValueError):
             live_command("front", config, True)
@@ -330,6 +344,42 @@ class AccessoryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(processes), 2)
             self.assertTrue(all(process.returncode is not None for process in processes))
 
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg tools required")
+    @patch.dict("os.environ", {"HOMEKIT_DEFER_RECORDING_AUDIO": "garage, front#door "})
+    async def test_deferred_recording_audio_is_aac_even_with_video_copy(self):
+        selection = recording_selection()
+        cmd = recording_command("front", selection, True, copy_video=True, defer_audio=True)
+        cmd = [
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x120:r=15",
+            "-f", "lavfi", "-i", "sine=sample_rate=8000", "-t", "8",
+        ] + cmd[cmd.index("-map"):]
+        codec = cmd.index("-c:v")
+        cmd[codec + 1:codec + 2] = ["libx264", "-threads", "1", "-g", "60"]
+        cmd[cmd.index("0:a:0?")] = "1:a:0"
+        cmd[cmd.index("-c:a") + 1] = "pcm_mulaw"
+        reader = asyncio.StreamReader()
+        reader.feed_data(await asyncio.to_thread(subprocess.check_output, cmd))
+        reader.feed_eof()
+        init, *fragments = [p.data async for p in fmp4_recording_packets(reader) if not p.is_last]
+        self.assertEqual(init[4:12], b"ftypqt  ")
+        with tempfile.TemporaryDirectory() as tmp:
+            _, camera = self.make_accessory(Path(tmp) / "state", True)
+            self.assertTrue(camera.defer_recording_audio)
+            camera._selected_recording_config = selection
+            camera.initialization = init
+            camera.fragments.extend((i, time(), data) for i, data in enumerate(fragments, 1))
+            result = [p async for p in camera.handle_recording_stream(1)]
+        self.assertTrue(result[-1].is_last)
+        probe = await asyncio.to_thread(
+            subprocess.run, ["ffprobe", "-v", "error", "-count_frames", "-show_entries",
+                             "stream=codec_name,width,height,sample_rate,nb_read_frames", "-of", "json", "pipe:0"],
+            input=b"".join(p.data for p in result), capture_output=True, check=True,
+        )
+        video, audio = json.loads(probe.stdout)["streams"]
+        self.assertEqual((video["codec_name"], video["width"], video["height"]), ("h264", 160, 120))
+        self.assertEqual(int(video["nb_read_frames"]), 120)
+        self.assertEqual((audio["codec_name"], audio["sample_rate"]), ("aac", "32000"))
+
     async def test_homepod_discovery_updates_and_removal(self):
         hubs = HomeHubs()
         info = Mock()
@@ -428,6 +478,54 @@ class AccessoryTests(unittest.IsolatedAsyncioTestCase):
                 )
                 with self.assertRaises(RuntimeError):
                     camera.get_snapshot(size)
+
+    @patch.dict("os.environ", {"HOMEKIT_WARM_STREAMS": "garage, front#door "})
+    async def test_warm_camera_coalesces_snapshot_refreshes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, camera = self.make_accessory(Path(tmp) / "state", True)
+            size = {"image-width": 640, "image-height": 360}
+            cached, fresh = b"\xff\xd8cached", b"\xff\xd8fresh"
+            camera.snapshot = (monotonic() - 21, (640, 360), cached)
+            with patch.object(camera, "_fetch_snapshot", return_value=fresh) as fetch:
+                self.assertEqual(await camera.async_get_snapshot(size), cached)
+                self.assertEqual(await camera.async_get_snapshot(size), cached)
+                await camera.snapshot_refresh
+                self.assertEqual(await camera.async_get_snapshot(size), fresh)
+                fetch.assert_called_once_with((640, 360))
+
+    @patch.dict("os.environ", {"HOMEKIT_WARM_STREAMS": "garage"})
+    async def test_warming_skips_unselected_cameras(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, camera = self.make_accessory(Path(tmp) / "state")
+            self.assertFalse(camera.warm_stream)
+
+    @patch.dict("os.environ", {"HOMEKIT_WARM_STREAMS": "front#door"})
+    async def test_warmer_hands_off_after_first_recording_fragment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, camera = self.make_accessory(Path(tmp) / "state", True)
+            camera.recorder = Mock()
+            closed = asyncio.Event()
+
+            async def media(_size):
+                camera.fragments.append((1, time(), b"fragment"))
+                return b"data"
+
+            reader = SimpleNamespace(
+                readuntil=AsyncMock(return_value=b"HTTP/1.1 200 OK\r\n\r\n"),
+                read=AsyncMock(side_effect=media),
+            )
+            writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock(side_effect=closed.set))
+            with patch("wyzebridge.homekit.asyncio.open_connection", return_value=(reader, writer)):
+                warmer = asyncio.create_task(camera._warm_go2rtc_stream("http://127.0.0.1:1984"))
+                try:
+                    await asyncio.wait_for(closed.wait(), 1)
+                finally:
+                    warmer.cancel()
+                    await asyncio.gather(warmer, return_exceptions=True)
+            self.assertTrue(camera.warm_stream)
+            self.assertIn(b"src=front%23door&video=all", writer.write.call_args.args[0])
+            reader.read.assert_awaited_once()
+            writer.close.assert_called_once()
 
     async def test_stop_drains_and_reaps_output_process(self):
         process = await asyncio.create_subprocess_exec(

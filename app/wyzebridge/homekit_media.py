@@ -98,13 +98,17 @@ def decoder_options(source_video):
     return ["-c:v", "h264_v4l2m2m"] if eligible else []
 
 
-def rtsp_input(uri, decoder=()):
+def rtsp_input(uri, decoder=(), *, fast_probe=False, skip_fps_probe=False, threads=None):
     override = (os.getenv("HOMEKIT_RTSP_PORT") or "").strip()
     port = int(override) if override.isdigit() and 1 <= int(override) <= 65535 else mediamtx_rtsp_port()
+    probe = ["-analyzeduration", "500000", "-probesize", "131072"] if fast_probe else []
+    if skip_fps_probe:
+        probe += ["-fpsprobesize", "0"]
     return [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
         "-flags", "+low_delay",
         "-rtsp_transport", "tcp", "-timeout", "35000000",
+        *probe, *(("-threads", str(threads)) if threads is not None else ()),
         *decoder, "-i", f"rtsp://127.0.0.1:{port}/{quote(uri, safe='')}",
     ]
 
@@ -157,7 +161,7 @@ def rtp_output(config, media, mtu, local_port):
     ]
 
 
-def live_command(uri, config, audio, video_codec="libx264", threads=2, source_video=None):
+def live_command(uri, config, audio, video_codec="libx264", threads=2, source_video=None, *, skip_fps_probe=False):
     size = tuple(config[key] for key in ("width", "height", "fps"))
     if (size[0], size[1]) not in RESOLUTION_SIZES or not 1 <= size[2] <= 30:
         raise ValueError("Unsupported HomeKit resolution")
@@ -165,7 +169,11 @@ def live_command(uri, config, audio, video_codec="libx264", threads=2, source_vi
     level = LEVELS[config["v_level"][0]]
     bitrate = max(64, min(config["v_max_bitrate"], 6000))
     mtu = max(256, min(int.from_bytes(config.get("v_max_mtu") or b"", "little") or 1200, 1378))
-    command = rtsp_input(uri, decoder_options(source_video)) + ["-filter_threads", str(threads)]
+    fast_probe = any(name.strip() == uri for name in os.getenv("HOMEKIT_FAST_PROBE_CAMERAS", "").split(","))
+    command = rtsp_input(
+        uri, decoder_options(source_video), fast_probe=fast_probe, skip_fps_probe=skip_fps_probe, threads=threads,
+    )
+    command += ["-filter_threads", str(threads)]
     send_audio = audio and config.get("a_codec") == b"\x03"
     command += video_options(size, profile, level, bitrate, size[2] * 2, codec=video_codec, threads=threads)
     command += ["-an", "-sn", "-dn"] + rtp_output(config, "v", mtu, config["local_video_port"])
@@ -186,15 +194,15 @@ def fragment_length_ms(config):
     return containers[0].fragment_length_ms if containers else FRAGMENT_SECONDS * 1000
 
 
-def fragmented_mp4_output(config):
+def fragmented_mp4_output(config, container="mp4"):
     return [
         "-movflags", "+empty_moov+delay_moov+default_base_moof+frag_keyframe+skip_trailer",
-        "-min_frag_duration", str(fragment_length_ms(config) * 1000), "-flush_packets", "1", "-f", "mp4", "pipe:1",
+        "-min_frag_duration", str(fragment_length_ms(config) * 1000), "-flush_packets", "1", "-f", container, "pipe:1",
     ]
 
 
 def recording_command(uri, config, audio, copy_video=False, video_codec="libx264", threads=2,
-                      remux_hevc=False, source_video=None, mpegts_output=False):
+                      remux_hevc=False, source_video=None, mpegts_output=False, defer_audio=False):
     """Read RTSP for buffering, or the buffered fMP4 on stdin when uri is None."""
     video = config.video
     attributes = video.attributes[0]
@@ -222,8 +230,10 @@ def recording_command(uri, config, audio, copy_video=False, video_codec="libx264
             max(64, min(video.bitrate_kbps, 6000)), size[2] * fragment_seconds,
             codec=video_codec, threads=threads,
         )
-    if audio and uri is None:
-        # The shared prebuffer already contains the negotiated AAC track.
+    prebuffer = uri is not None
+    copy_audio = defer_audio if prebuffer else not defer_audio
+    if audio and copy_audio:
+        # Reuse AAC from the MP4 prebuffer, or store the original audio in the MOV prebuffer.
         command += ["-map", "0:a:0?", "-c:a", "copy"]
     elif audio:
         if config.audio.codec_type != 0 or config.audio.sample_rate != 3:
@@ -236,7 +246,7 @@ def recording_command(uri, config, audio, copy_video=False, video_codec="libx264
     command += ["-sn", "-dn"]
     if mpegts_output:
         return command + ["-muxdelay", "0", "-flush_packets", "1", "-f", "mpegts", "pipe:1"]
-    return command + fragmented_mp4_output(config)
+    return command + fragmented_mp4_output(config, "mov" if prebuffer and audio and defer_audio else "mp4")
 
 
 @asynccontextmanager
