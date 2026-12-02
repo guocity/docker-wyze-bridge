@@ -14,6 +14,7 @@ export async function verifyVideoTools(ffmpeg, ffprobe, signal) {
   const commands = [
     [ffmpeg, '-encoders', ['hevc_videotoolbox', 'libopus']],
     [ffmpeg, '-filters', ['scale_vt']],
+    [ffmpeg, '-hwaccels', ['videotoolbox']],
     [ffprobe, '-version', ['ffprobe version']],
   ];
   await Promise.all(commands.map(async ([tool, arg, expected]) => {
@@ -35,7 +36,10 @@ export function tiersFor(resolution) {
   ];
 }
 
-const rtspInput = (source) => ['-rtsp_transport', 'tcp', '-timeout', '12000000', '-i', source];
+const rtspInput = (source, audio = true) => [
+  '-rtsp_transport', 'tcp', '-timeout', '12000000',
+  '-allowed_media_types', audio ? 'video+audio' : 'video', '-i', source,
+];
 
 export async function probeVideo(ffprobe, source, tier, signal, onRetry) {
   const args = [
@@ -64,14 +68,15 @@ export async function probeVideo(ffprobe, source, tier, signal, onRetry) {
     fps: seconds ? frames / seconds : 0, audio: streams.some(stream => stream.codec_type === 'audio') };
 }
 
-export function tierArguments(source, tier, audio) {
-  const includeAudio = tier.sound;
+export function tierArguments(source, tier, audio, video) {
+  const includeAudio = Boolean(tier.sound);
   const silence = includeAudio && !audio;
   return [
-    ...ffmpegFlags, ...videoToolbox, ...rtspInput(source),
+    ...ffmpegFlags, ...videoToolbox, ...rtspInput(source, includeAudio && audio),
     ...(silence ? ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=mono'] : []),
     '-map', '0:v:0',
-    '-vf', `scale_vt=w=${tier.width}:h=${tier.height},fps=${tier.frameRate}`,
+    '-vf', video?.width === tier.width && video?.height === tier.height
+      ? `fps=${tier.frameRate}` : `fps=${tier.frameRate},scale_vt=w=${tier.width}:h=${tier.height}`,
     '-c:v', 'hevc_videotoolbox', '-allow_sw', '0', '-realtime', '1', '-bf', '0',
     '-tag:v', 'hvc1', '-g', String(tier.frameRate * 2),
     '-b:v', `${tier.bitrate}k`, '-maxrate', `${tier.peakBitrate}k`, '-bufsize', `${tier.peakBitrate}k`,
@@ -104,9 +109,9 @@ function spawnVideo(ffmpeg, args) {
   return { stdout: child.stdout, closed, stop };
 }
 
-export function streamTier(ffmpeg, source, tierStream, audio, log) {
+export function streamTier(ffmpeg, source, tierStream, video, log) {
   const tier = tierStream.tier;
-  const process = spawnVideo(ffmpeg, tierArguments(source, tier, audio));
+  const process = spawnVideo(ffmpeg, tierArguments(source, tier, video?.audio, video));
   let released = false;
   log(`Started ${tier.width}×${tier.height} at ${tier.frameRate} fps for ${tierStream.reason}`);
   tierStream.defer(() => {
@@ -174,8 +179,8 @@ export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, s
       const video = await probeVideo(ffprobe, source, highTier, signal);
       signal.throwIfAborted();
       const process = spawnVideo(ffmpeg, [
-        ...ffmpegFlags, ...videoToolbox, ...rtspInput(source),
-        '-map', '0:v:0', '-vf', `scale_vt=w=${previewWidth}:h=${previewHeight},fps=${motionFps},hwdownload,format=nv12,format=gray`,
+        ...ffmpegFlags, ...videoToolbox, ...rtspInput(source, false),
+        '-map', '0:v:0', '-vf', `fps=${motionFps},scale_vt=w=${previewWidth}:h=${previewHeight},hwdownload,format=nv12,format=gray`,
         '-an', '-f', 'rawvideo', 'pipe:1',
       ]);
       const detect = createMotionDetector(motion);
@@ -241,7 +246,7 @@ export async function snapshot(ffmpeg, source, request, signal) {
   const height = Math.max(2, Math.floor(Math.min(1080, request.height) / 2) * 2);
   const child = spawn(ffmpeg, [
     ...ffmpegFlags, '-max_error_rate', '1', ...videoToolbox, '-skip_frame', 'nokey',
-    ...(request.keyframe ? ['-i', 'pipe:0'] : rtspInput(source)),
+    ...(request.keyframe ? ['-i', 'pipe:0'] : rtspInput(source, false)),
     '-map', '0:v:0', '-frames:v', '1',
     '-vf', `scale_vt=w=${width}:h=${height},hwdownload,format=nv12,format=yuvj420p`,
     '-c:v', 'mjpeg', '-f', 'image2pipe', 'pipe:1',

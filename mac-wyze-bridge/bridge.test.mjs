@@ -45,6 +45,18 @@ test('uses the required tiers, VideoToolbox and shared Opus audio', () => {
   assert.ok(!tierArguments(rtsp, tiers[1], true).includes('libopus'));
 });
 
+test('skips matching-size scaling and requests source audio only for tiers that use it', () => {
+  const [high, , low] = tiersFor('1440p');
+  const source = { width: 2560, height: 1440 };
+  const options = (args) => Object.fromEntries(['-vf', '-allowed_media_types'].map(flag => [flag, args[args.indexOf(flag) + 1]]));
+  assert.deepEqual(options(tierArguments(rtsp, { ...high, sound: true }, true, source)), {
+    '-vf': 'fps=30', '-allowed_media_types': 'video+audio',
+  });
+  assert.deepEqual(options(tierArguments(rtsp, low, true, source)), {
+    '-vf': 'fps=15,scale_vt=w=640:h=360', '-allowed_media_types': 'video',
+  });
+});
+
 test('retries a failed initial stream probe when requested', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'mac-wyze-probe-'));
   t.after(() => rm(directory, { recursive: true, force: true }));

@@ -98,7 +98,7 @@ try {
 
   await Promise.all(tiers.map(async (tier) => {
     const file = join(dir, `tier-${tier.id}.mp4`);
-    const args = tierArguments(rtsp, { ...tier, sound: tier.id === 1 }, true);
+    const args = tierArguments(rtsp, { ...tier, sound: tier.id === 1 }, video.audio, video);
     args.splice(-3, 0, '-t', '2');
     args[args.length - 1] = file;
     await exec('ffmpeg', args, { timeout: 12000 });

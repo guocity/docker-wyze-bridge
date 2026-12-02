@@ -225,7 +225,7 @@ export function makeCamera({ camera, identity, source, ffmpeg, log }) {
     tiers[0].keepRunning = true;
     tiers.at(-1).keepRunning = true;
   }
-  let cameraAudio = false;
+  let sourceVideo;
   const controller = new CameraController({
     sensors: { motion: true },
     cameraCapabilities: {
@@ -236,7 +236,7 @@ export function makeCamera({ camera, identity, source, ffmpeg, log }) {
         audio: { bitrate: 24, channels: 1, packetTime: 20, source: 'shared' },
         tiers,
       }],
-      streaming: { delegate: { tierDemandStarted: stream => streamTier(ffmpeg, source, stream, cameraAudio, log) } },
+      streaming: { delegate: { tierDemandStarted: stream => streamTier(ffmpeg, source, stream, sourceVideo, log) } },
       snapshot: (request, signal) => snapshot(ffmpeg, source, request, signal),
       recording: { tierId: 1, mode: 'prebuffered', prebuffer: 5000 },
     },
@@ -261,7 +261,7 @@ export function makeCamera({ camera, identity, source, ffmpeg, log }) {
   return {
     accessory, controller, highTier: tiers[0],
     online(video) {
-      cameraAudio = video.audio;
+      sourceVideo = video;
       log(`Online: ${logVideo(video)}`);
       controller.updateSourceState('available');
     },

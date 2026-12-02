@@ -54,7 +54,9 @@ The launch agent runs at sign-in. Its logs are `bridge.log` and `bridge-error.lo
 
 A camera's requested `resolution` defaults to `1440p`. Use `1080p` if `check` reports a 1080p source. The bridge verifies source dimensions before it brings a camera online. It converts the camera's frame rate to the advertised HomeKit rate while preserving the spatial resolution of the high tier. Motion detection uses small grayscale frames checked four times per second. Set `motionThreshold` to a fraction between 0 and 1 to tune the amount of change that triggers it. The default is 0.04.
 
-For cameras that are slow to open in Apple Home, set `"warmLive": true` on that camera. This keeps its high and low video tiers ready while streaming is allowed and uses two continuous VideoToolbox encoders for that camera.
+Video decoding, scaling, and HEVC encoding use macOS VideoToolbox. The bridge skips scaling when a tier already matches the camera resolution, drops unneeded frames before scaling, and does not request audio for video-only streams. Motion analysis, Opus audio encoding, and JPEG snapshot encoding still use the CPU.
+
+For cameras that are slow to open in Apple Home, set `"warmLive": true` on that camera. It keeps the high and low live tiers running continuously while streaming is allowed, which costs extra CPU and media-engine time even when nobody is watching. Leave it off for cameras that open reliably without it; this does not disable the recording prebuffer.
 
 ## Pair and record
 
