@@ -65,7 +65,7 @@ try {
   const config = join(dir, 'config.json');
   await writeFile(config, JSON.stringify({
     bind, hapPort, rtspPort: bridgePort, stateDir: dir, go2rtc,
-    cameras: [{ id: 'synthetic', name: 'Synthetic test camera', rtsp: source, motionThreshold: 0.002 }],
+    cameras: [{ id: 'synthetic', name: 'Synthetic test camera', rtsp: source, motionThreshold: 0.002, warmLive: true }],
   }), { mode: 0o600 });
   bridge = spawn(process.execPath, [join(import.meta.dirname, 'bridge.mjs'), 'run', config], {
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -77,8 +77,10 @@ try {
   await once(bridge, 'spawn');
   await until(() => {
     assert.equal(bridge.exitCode, null, bridgeLog);
-    return bridgeLog.includes('Online:') && bridgeLog.includes('Motion detected');
-  }, 'HomeKit startup, online status and synthetic motion');
+    return bridgeLog.includes('Online:') && bridgeLog.includes('Motion detected') &&
+      bridgeLog.includes('Started 2560×1440 at 30 fps for keepRunning') &&
+      bridgeLog.includes('Started 640×360 at 15 fps for keepRunning');
+  }, 'HomeKit startup, online status, synthetic motion and warm live tiers');
 
   const response = await fetch(`http://${bind}:${hapPort}/identify`, { method: 'POST', signal: timeout });
   assert.equal(response.status, 204);

@@ -34,7 +34,27 @@ node --env-file=../.env bridge.mjs run
 
 For a direct RTSP source, skip discovery. After discovery, a local P2P camera also works without loading the Wyze login environment. For either case, use `node bridge.mjs check` and `npm start`.
 
+### Start the M2 launch agent
+
+Sign in to the M2 as `server-m2` and run the startup command over SSH if the launch agent is unloaded.
+
+```sh
+ssh server-m2@192.168.18.2 \
+  'launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.mac-wyze-bridge.plist"'
+```
+
+To stop it for the current login session, run:
+
+```sh
+ssh server-m2@192.168.18.2 \
+  'launchctl bootout "gui/$(id -u)/local.mac-wyze-bridge"'
+```
+
+The launch agent runs at sign-in. Its logs are `bridge.log` and `bridge-error.log` in the state directory.
+
 A camera's requested `resolution` defaults to `1440p`. Use `1080p` if `check` reports a 1080p source. The bridge verifies source dimensions before it brings a camera online. It converts the camera's frame rate to the advertised HomeKit rate while preserving the spatial resolution of the high tier. Motion detection uses small grayscale frames checked four times per second. Set `motionThreshold` to a fraction between 0 and 1 to tune the amount of change that triggers it. The default is 0.04.
+
+For cameras that are slow to open in Apple Home, set `"warmLive": true` on that camera. This keeps its high and low video tiers ready while streaming is allowed and uses two continuous VideoToolbox encoders for that camera.
 
 ## Pair and record
 

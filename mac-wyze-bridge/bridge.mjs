@@ -1,4 +1,5 @@
 import { randomBytes, randomInt, randomUUID } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { link, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
@@ -12,6 +13,7 @@ import { startWyzeSignaling } from './wyze-webrtc.mjs';
 
 const defaultState = join(homedir(), 'Library', 'Application Support', 'Mac Wyze Bridge');
 const localGo2rtc = fileURLToPath(new URL('./bin/go2rtc', import.meta.url));
+const recordingDiagnostics = channel('HAP-NodeJS:Camera:CMAFRecording');
 const safe = (text) => String(text).replace(/(?:rtsps?|wyze):\/\/[^\s'"]+/gi, '[camera URL]').replace(/[\x00-\x09\x0B-\x1F\x7F]/g, ' ');
 const log = (message) => console.log(`${new Date().toISOString()} ${safe(message)}`);
 
@@ -59,6 +61,9 @@ export function validateConfig(input) {
 
     const resolution = camera.resolution ?? '1440p';
     if (!['1440p', '1080p'].includes(resolution)) throw new Error(`Invalid resolution for ${camera.id}`);
+    if (camera.warmLive !== undefined && typeof camera.warmLive !== 'boolean') {
+      throw new Error(`Camera ${camera.id}: warmLive must be true or false`);
+    }
     if (camera.transport !== undefined && (!camera.wyze || !['p2p', 'webrtc'].includes(camera.transport))) {
       throw new Error(`Camera ${camera.id}: transport can be p2p or webrtc for Wyze sources`);
     }
@@ -214,6 +219,11 @@ export function makeCamera({ camera, identity, source, ffmpeg, log }) {
   const identifier = uuid.generate(`mac-wyze-bridge:${identity.username}`);
   const sensor = uuid.generate(`${identifier}:main`);
   const tiers = tiersFor(camera.resolution);
+  if (camera.warmLive) {
+    // HomeKit can use the buffered keyframe instead of waiting for FFmpeg to join the camera's next GOP.
+    tiers[0].keepRunning = true;
+    tiers.at(-1).keepRunning = true;
+  }
   let cameraAudio = false;
   const controller = new CameraController({
     sensors: { motion: true },
@@ -235,6 +245,9 @@ export function makeCamera({ camera, identity, source, ffmpeg, log }) {
   controller.on('live-view-ended', () => log('HomeKit live view ended'));
   controller.on('recording-started', () => log('HomeKit recording started'));
   controller.on('recording-ended', ({ outcome, segments }) => log(`HomeKit recording ${outcome}, ${segments} media segments`));
+  controller.on('operating-mode-change', ({ field, value, reason }) => {
+    if (field === 'recordingActive') log(`HomeKit recording setting ${value ? 'on' : 'off'} (${reason})`);
+  });
 
   const accessory = new Accessory(camera.name, identifier);
   accessory.getService(Service.AccessoryInformation)
@@ -291,6 +304,17 @@ async function run(config, stopping) {
   });
   const accessories = [];
   const watchers = [];
+  const cameraLogs = new Map();
+  const recordingEvent = ({ accessoryUUID, characteristic, kind }) => {
+    const cameraLog = cameraLogs.get(accessoryUUID);
+    if (!cameraLog || typeof kind !== 'string') return;
+    if (kind === 'write-answered' && characteristic === 'Camera Client CSR') {
+      cameraLog('HomeKit recording certificate request answered');
+    } else if (kind.startsWith('write-refused') || ['nonce-refused', 'certificate-refused', 'point-refused', 'point-refused-no-server-ca'].includes(kind)) {
+      cameraLog(`HomeKit recording provisioning refused (${kind}${characteristic ? `, ${characteristic}` : ''})`);
+    }
+  };
+  recordingDiagnostics.subscribe(recordingEvent);
   try {
     const hapPath = join(config.stateDir, 'homekit');
     await mkdir(hapPath, { mode: 0o700, recursive: true });
@@ -303,6 +327,7 @@ async function run(config, stopping) {
       const cameraLog = (message) => log(`[${camera.name}] ${message}`);
       const state = makeCamera({ camera, identity, source, ffmpeg: config.ffmpeg, log: cameraLog });
       const { accessory, highTier } = state;
+      cameraLogs.set(accessory.UUID, cameraLog);
       accessories.push(accessory);
       const port = config.hapPort + i;
       await accessory.publish({ ...identity, bind: config.bind, port, category: Categories.IP_CAMERA, addIdentifyingMaterial: false });
@@ -316,6 +341,7 @@ async function run(config, stopping) {
   } finally {
     stopping.abort();
     await Promise.allSettled(accessories.map(accessory => accessory.unpublish()));
+    recordingDiagnostics.unsubscribe(recordingEvent);
     await Promise.allSettled(watchers);
     await relay.stop();
     log('Stopped');
