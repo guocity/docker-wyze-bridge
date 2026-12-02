@@ -78,6 +78,7 @@ try {
   await until(() => {
     assert.equal(bridge.exitCode, null, bridgeLog);
     return bridgeLog.includes('Online:') && bridgeLog.includes('Motion detected') &&
+      bridgeLog.includes('Motion preview now uses the high-tier decoder') &&
       bridgeLog.includes('Started 2560×1440 at 30 fps for keepRunning') &&
       bridgeLog.includes('Started 640×360 at 15 fps for keepRunning');
   }, 'HomeKit startup, online status, synthetic motion and warm live tiers');
@@ -98,9 +99,8 @@ try {
 
   await Promise.all(tiers.map(async (tier) => {
     const file = join(dir, `tier-${tier.id}.mp4`);
-    const args = tierArguments(rtsp, { ...tier, sound: tier.id === 1 }, video.audio, video);
-    args.splice(-3, 0, '-t', '2');
-    args[args.length - 1] = file;
+    const args = tierArguments(rtsp, { ...tier, sound: tier.id === 1 }, video.audio, video, tier.id === 1)
+      .flatMap(arg => arg === 'pipe:1' ? ['-t', '2', file] : arg === 'pipe:3' ? ['-t', '2', '-y', '/dev/null'] : [arg]);
     await exec('ffmpeg', args, { timeout: 12000 });
     const { stdout } = await exec('ffprobe', ['-v', 'error', '-show_streams', '-of', 'json', file]);
     const tracks = JSON.parse(stdout).streams;

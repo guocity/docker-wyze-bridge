@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { Service } from '@homebridge/hap-nodejs';
 import { makeCamera, relaySources, validateConfig } from './bridge.mjs';
-import { createMotionDetector, probeVideo, tierArguments, tiersFor, watchCamera } from './media.mjs';
+import { createMotionDetector, createSharedPreview, probeVideo, tierArguments, tiersFor, watchCamera } from './media.mjs';
 
 const rtsp = 'rtsp://127.0.0.1:8554/camera';
 const camera = { id: 'yard', name: 'Yard Camera', rtsp };
@@ -103,6 +105,61 @@ process.stdout.write(Buffer.alloc(160 * 90), () => process.exit(1));
   });
   assert.deepEqual(events, ['online', 'recovering', 'online']);
 });
+
+test('takes motion from the high tier only after a complete frame and restores standalone motion on release',
+  { timeout: 8000 }, async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'mac-wyze-preview-'));
+    const stopping = new AbortController();
+    t.after(async () => { stopping.abort(); await rm(directory, { recursive: true, force: true }); });
+    const ffprobe = join(directory, 'ffprobe');
+    const ffmpeg = join(directory, 'ffmpeg');
+    const marker = JSON.stringify(join(directory, 'stopped'));
+    await writeFile(ffprobe, `#!/usr/bin/env node
+console.log(JSON.stringify({ streams: [{ codec_type: 'video', codec_name: 'h264', width: 2560, height: 1440 }] }));
+`, { mode: 0o700 });
+    await writeFile(ffmpeg, `#!/usr/bin/env node
+const { existsSync, writeFileSync } = require('node:fs');
+const marker = ${marker};
+const frame = Buffer.alloc(160 * 90);
+process.on('SIGTERM', () => { writeFileSync(marker, ''); process.exit(0); });
+process.stdout.write(frame);
+if (existsSync(marker)) {
+  process.stdout.write(Buffer.alloc(frame.length, 255));
+  process.stdout.write(frame);
+}
+setInterval(() => process.stdout.write(frame), 100);
+`, { mode: 0o700 });
+
+    const events = [];
+    const logs = [];
+    const preview = createSharedPreview();
+    const pipe = new PassThrough();
+    const detach = preview.attach(pipe);
+    const task = watchCamera({ ffmpeg, ffprobe, source: rtsp, highTier: tiersFor('1440p')[0], preview,
+      log: message => logs.push(message), signal: stopping.signal, state: {
+        online: () => events.push('online'), recovering: () => events.push('recovering'),
+        offline: () => events.push('offline'), motion: detected => events.push(detected),
+      },
+    });
+    const waitFor = async (predicate) => {
+      for (let i = 0; i < 200 && !predicate(); i++) await sleep(20, undefined, { signal: t.signal });
+      assert.ok(predicate());
+    };
+    try {
+      await waitFor(() => events.includes('online'));
+      pipe.write(Buffer.alloc(160 * 90 - 1));
+      assert.equal(logs.length, 0);
+      pipe.write(Buffer.alloc(1));
+      await waitFor(() => logs.some(message => message.includes('high-tier decoder')));
+      detach();
+      await waitFor(() => events.includes(true));
+      assert.deepEqual(events, ['online', true]);
+    } finally {
+      stopping.abort();
+      pipe.destroy();
+      await task;
+    }
+  });
 
 test('ignores a single changed frame and holds motion across quiet frames', () => {
   const motion = createMotionDetector({ threshold: 0.25, holdMs: 2000 });

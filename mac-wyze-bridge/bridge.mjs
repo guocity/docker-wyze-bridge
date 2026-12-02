@@ -7,7 +7,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Accessory, CameraController, CameraSensorIntent, Categories, Characteristic, HAPStorage, Service, uuid } from '@homebridge/hap-nodejs';
-import { probeVideo, snapshot, streamTier, tiersFor, verifyVideoTools, watchCamera } from './media.mjs';
+import { createSharedPreview, probeVideo, snapshot, streamTier, tiersFor, verifyVideoTools, watchCamera } from './media.mjs';
 import { startRelay } from './relay.mjs';
 import { startWyzeSignaling } from './wyze-webrtc.mjs';
 
@@ -225,6 +225,7 @@ export function makeCamera({ camera, identity, source, ffmpeg, log }) {
     tiers[0].keepRunning = true;
     tiers.at(-1).keepRunning = true;
   }
+  const preview = createSharedPreview();
   let sourceVideo;
   const controller = new CameraController({
     sensors: { motion: true },
@@ -236,7 +237,8 @@ export function makeCamera({ camera, identity, source, ffmpeg, log }) {
         audio: { bitrate: 24, channels: 1, packetTime: 20, source: 'shared' },
         tiers,
       }],
-      streaming: { delegate: { tierDemandStarted: stream => streamTier(ffmpeg, source, stream, sourceVideo, log) } },
+      streaming: { delegate: { tierDemandStarted: stream => streamTier(ffmpeg, source, stream, sourceVideo, log,
+        stream.tier.id === tiers[0].id ? preview : undefined) } },
       snapshot: (request, signal) => snapshot(ffmpeg, source, request, signal),
       recording: { tierId: 1, mode: 'prebuffered', prebuffer: 5000 },
     },
@@ -259,7 +261,7 @@ export function makeCamera({ camera, identity, source, ffmpeg, log }) {
   accessory.on('identify', (_paired, finish) => { log('HomeKit identify requested'); finish(); });
   accessory.on('paired', () => log('Paired with Apple Home'));
   return {
-    accessory, controller, highTier: tiers[0],
+    accessory, controller, highTier: tiers[0], preview,
     online(video) {
       sourceVideo = video;
       log(`Online: ${logVideo(video)}`);
@@ -340,7 +342,7 @@ async function run(config, stopping) {
       cameraLog(`HomeKit listening on port ${port}`);
       if (!accessory.accessoryInfo?.paired()) cameraLog(`Apple Home setup code ${identity.pincode}`);
       watchers.push(watchCamera({ ffmpeg: config.ffmpeg, ffprobe: config.ffprobe, source, highTier,
-        motion: camera.motion, state, log: cameraLog, signal }).catch(error => stopping.abort(error)));
+        motion: camera.motion, state, log: cameraLog, signal, preview: state.preview }).catch(error => stopping.abort(error)));
     }
     if (!signal.aborted) await once(signal, 'abort');
     signal.throwIfAborted();

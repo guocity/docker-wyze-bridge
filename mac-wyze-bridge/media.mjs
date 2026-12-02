@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -9,6 +10,8 @@ const previewWidth = 160;
 const previewHeight = 90;
 const previewSize = previewWidth * previewHeight;
 const motionFps = 4;
+const motionFilter = `fps=${motionFps},scale_vt=w=${previewWidth}:h=${previewHeight},hwdownload,format=nv12,format=gray`;
+const motionOutput = ['-c:v', 'rawvideo', '-threads:v', '1', '-an', '-f', 'rawvideo'];
 
 export async function verifyVideoTools(ffmpeg, ffprobe, signal) {
   const commands = [
@@ -68,15 +71,18 @@ export async function probeVideo(ffprobe, source, tier, signal, onRetry) {
     fps: seconds ? frames / seconds : 0, audio: streams.some(stream => stream.codec_type === 'audio') };
 }
 
-export function tierArguments(source, tier, audio, video) {
+export function tierArguments(source, tier, audio, video, preview = false) {
   const includeAudio = Boolean(tier.sound);
   const silence = includeAudio && !audio;
+  const tierFilter = video?.width === tier.width && video?.height === tier.height
+    ? `fps=${tier.frameRate}` : `fps=${tier.frameRate},scale_vt=w=${tier.width}:h=${tier.height}`;
   return [
     ...ffmpegFlags, ...videoToolbox, ...rtspInput(source, includeAudio && audio),
     ...(silence ? ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=mono'] : []),
-    '-map', '0:v:0',
-    '-vf', video?.width === tier.width && video?.height === tier.height
-      ? `fps=${tier.frameRate}` : `fps=${tier.frameRate},scale_vt=w=${tier.width}:h=${tier.height}`,
+    ...(preview ? [
+      '-filter_complex', `[0:v:0]split[home][preview];[home]${tierFilter}[tier];[preview]${motionFilter}[motion]`,
+      '-map', '[tier]',
+    ] : ['-map', '0:v:0', '-vf', tierFilter]),
     '-c:v', 'hevc_videotoolbox', '-allow_sw', '0', '-realtime', '1', '-bf', '0',
     '-tag:v', 'hvc1', '-g', String(tier.frameRate * 2),
     '-b:v', `${tier.bitrate}k`, '-maxrate', `${tier.peakBitrate}k`, '-bufsize', `${tier.peakBitrate}k`,
@@ -86,11 +92,12 @@ export function tierArguments(source, tier, audio, video) {
     ] : []),
     '-write_prft', 'wallclock', '-movflags', '+empty_moov+default_base_moof',
     '-frag_duration', '100000', '-flush_packets', '1', '-f', 'mp4', 'pipe:1',
+    ...(preview ? ['-map', '[motion]', ...motionOutput, 'pipe:3'] : []),
   ];
 }
 
-function spawnVideo(ffmpeg, args) {
-  const child = spawn(ffmpeg, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+function spawnVideo(ffmpeg, args, preview = false) {
+  const child = spawn(ffmpeg, args, { stdio: ['ignore', 'pipe', 'pipe', ...(preview ? ['pipe'] : [])] });
   let details = '';
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', text => { details = (details + text).slice(-1000); });
@@ -106,20 +113,40 @@ function spawnVideo(ffmpeg, args) {
     timer.unref();
     void closed.then(() => clearTimeout(timer));
   }
-  return { stdout: child.stdout, closed, stop };
+  return { stdout: child.stdout, preview: child.stdio[3], closed, stop };
 }
 
-export function streamTier(ffmpeg, source, tierStream, video, log) {
+function readMotionFrames(stream, onFrame) {
+  const frame = Buffer.alloc(previewSize);
+  let filled = 0;
+  stream.on('data', chunk => {
+    let offset = 0;
+    while (offset < chunk.length) {
+      const copied = chunk.copy(frame, filled, offset, offset + previewSize - filled);
+      filled += copied;
+      offset += copied;
+      if (filled === previewSize) {
+        filled = 0;
+        onFrame(frame);
+      }
+    }
+  });
+}
+
+export function streamTier(ffmpeg, source, tierStream, video, log, preview) {
   const tier = tierStream.tier;
-  const process = spawnVideo(ffmpeg, tierArguments(source, tier, video?.audio, video));
+  const process = spawnVideo(ffmpeg, tierArguments(source, tier, video?.audio, video, Boolean(preview)), Boolean(preview));
+  const detachPreview = preview?.attach(process.preview);
   let released = false;
   log(`Started ${tier.width}×${tier.height} at ${tier.frameRate} fps for ${tierStream.reason}`);
   tierStream.defer(() => {
     released = true;
+    detachPreview?.();
     process.stop();
   });
   process.stdout.on('data', chunk => tierStream.write(chunk));
   void process.closed.then(result => {
+    detachPreview?.();
     if (!released) {
       const message = result.error?.message || result.details || `FFmpeg ended (${result.code ?? result.killedBy})`;
       log(`Tier ${tier.id} stopped: ${message}`);
@@ -147,10 +174,39 @@ export function createMotionDetector({ threshold = 0.04, holdMs = 12_000 } = {})
   };
 }
 
-export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, state, log, signal }) {
+export function createSharedPreview() {
+  const events = new EventEmitter();
+  return {
+    events,
+    attach(pipe) {
+      const feed = {};
+      let active = true;
+      readMotionFrames(pipe, frame => {
+        if (active) events.emit('frame', feed, frame);
+      });
+      return () => {
+        if (!active) return;
+        active = false;
+        events.emit('detach', feed);
+      };
+    },
+  };
+}
+
+export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, state, log, signal, preview }) {
   let lastFailure = '';
   let available = false;
   let recoveryTimer;
+  let retryTimer;
+  let standalone;
+  let standaloneStarted = 0;
+  let retiringStandalone;
+  let sharedFeed;
+  let lastFrame = 0;
+  let video;
+  let moving = false;
+  let detect = createMotionDetector(motion);
+
   function recovering() {
     if (!available || recoveryTimer) return;
     state.recovering();
@@ -158,86 +214,134 @@ export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, s
       recoveryTimer = undefined;
       available = false;
       log('Offline: Video did not return during reconnect');
+      if (moving) state.motion(false);
+      moving = false;
+      detect = createMotionDetector(motion);
       state.offline();
     }, 25_000);
   }
-  try {
-    await watch();
-  } finally {
-    clearTimeout(recoveryTimer);
-  }
 
-  async function watch() {
-    while (!signal.aborted) {
-      await attempt();
-      await sleep(3000, undefined, { signal }).catch(() => {});
+  function onFrame(frame) {
+    lastFrame = Date.now();
+    if (!available || recoveryTimer) {
+      available = true;
+      clearTimeout(recoveryTimer);
+      recoveryTimer = undefined;
+      lastFailure = '';
+      state.online(video);
+    }
+    const detected = detect(frame, lastFrame);
+    if (moving !== detected) {
+      moving = detected;
+      state.motion(moving);
     }
   }
 
-  async function attempt() {
+  function removeStandalone() {
+    if (!standalone) return;
+    const ended = standalone;
+    standalone = undefined;
+    retiringStandalone = ended.closed;
+    ended.stop();
+    void ended.closed.then(() => {
+      retiringStandalone = undefined;
+      startStandalone();
+    });
+  }
+
+  function sharedFrame(feed, frame) {
+    if (signal.aborted || !video) return;
+    // Leave the standalone decoder in place until the high tier actually delivers a frame.
+    if (sharedFeed !== feed) {
+      log('Motion preview now uses the high-tier decoder');
+      sharedFeed = feed;
+      clearTimeout(retryTimer);
+      removeStandalone();
+    }
+    onFrame(frame);
+  }
+
+  function detachShared(feed) {
+    if (sharedFeed !== feed) return;
+    sharedFeed = undefined;
+    startStandalone();
+  }
+
+  function startStandalone() {
+    if (signal.aborted || standalone || retiringStandalone || sharedFeed) return;
+    const process = spawnVideo(ffmpeg, [
+      ...ffmpegFlags, ...videoToolbox, ...rtspInput(source, false),
+      '-map', '0:v:0', '-vf', motionFilter, ...motionOutput, 'pipe:1',
+    ]);
+    standalone = process;
+    standaloneStarted = Date.now();
+    readMotionFrames(process.stdout, frame => {
+      if (signal.aborted || standalone !== process) return;
+      onFrame(frame);
+    });
+    void process.closed.then(result => {
+      if (standalone !== process) return;
+      standalone = undefined;
+      if (signal.aborted) return;
+      recoverFrom(result.error?.message || result.details || 'Video feed stopped sending frames');
+      scheduleRetry();
+    });
+  }
+
+  function recoverFrom(message) {
+    if (moving) state.motion(false);
+    moving = false;
+    detect = createMotionDetector(motion);
+    recovering();
+    if (message !== lastFailure) {
+      log(`${available ? 'Reconnecting' : 'Offline'}: ${message}`);
+      lastFailure = message;
+    }
+  }
+
+  async function probeAndStart() {
+    if (signal.aborted || sharedFeed) return;
     try {
-      const video = await probeVideo(ffprobe, source, highTier, signal);
-      signal.throwIfAborted();
-      const process = spawnVideo(ffmpeg, [
-        ...ffmpegFlags, ...videoToolbox, ...rtspInput(source, false),
-        '-map', '0:v:0', '-vf', `fps=${motionFps},scale_vt=w=${previewWidth}:h=${previewHeight},hwdownload,format=nv12,format=gray`,
-        '-an', '-f', 'rawvideo', 'pipe:1',
-      ]);
-      const detect = createMotionDetector(motion);
-      const frame = Buffer.alloc(previewSize);
-      let filled = 0;
-      let online = false;
-      let moving = false;
-      let lastFrame = Date.now();
-      const watchdog = setInterval(() => {
-        const gap = Date.now() - lastFrame;
-        // Give HomeKit a chance to hold running tiers before its 10-second silence limit.
-        if (gap > 3000) recovering();
-        if (gap > 15_000) process.stop();
-      }, 1000);
-
-      signal.addEventListener('abort', process.stop, { once: true });
-      process.stdout.on('data', (chunk) => {
-        if (signal.aborted) return;
-        let offset = 0;
-        while (offset < chunk.length) {
-          const copied = chunk.copy(frame, filled, offset, offset + previewSize - filled);
-          filled += copied;
-          offset += copied;
-          if (filled !== previewSize) continue;
-
-          lastFrame = Date.now();
-          filled = 0;
-          if (!online || recoveryTimer || !available) {
-            online = available = true;
-            clearTimeout(recoveryTimer);
-            recoveryTimer = undefined;
-            lastFailure = '';
-            state.online(video);
-          }
-          const detected = detect(frame, lastFrame);
-          if (moving !== detected) {
-            moving = detected;
-            state.motion(moving);
-          }
-        }
-      });
-
-      const result = await process.closed;
-      signal.removeEventListener('abort', process.stop);
-      clearInterval(watchdog);
-      if (signal.aborted) return;
-      throw new Error(result.error?.message || result.details || 'Video feed stopped sending frames');
+      video = await probeVideo(ffprobe, source, highTier, signal);
+      startStandalone();
     } catch (error) {
-      if (signal.aborted) return;
-      if (available) state.motion(false);
-      recovering();
-      const message = error.stderr?.toString().trim() || error.message;
-      if (message !== lastFailure) {
-        log(`${available ? 'Reconnecting' : 'Offline'}: ${message}`);
-        lastFailure = message;
-      }
+      if (signal.aborted || sharedFeed) return;
+      recoverFrom(error.stderr?.toString().trim() || error.message);
+      scheduleRetry();
     }
+  }
+
+  function scheduleRetry() {
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => { probe = probeAndStart(); }, 3000);
+  }
+
+  preview?.events.on('frame', sharedFrame);
+  preview?.events.on('detach', detachShared);
+  const watchdog = setInterval(() => {
+    const gap = Date.now() - lastFrame;
+    // Give HomeKit a chance to hold running tiers before its 10-second silence limit.
+    if (gap > 3000) {
+      recovering();
+      if (sharedFeed) detachShared(sharedFeed);
+    }
+    if (standalone && Date.now() - Math.max(lastFrame, standaloneStarted) > 15_000) standalone.stop();
+  }, 1000);
+  const stopped = new Promise(resolve => {
+    if (signal.aborted) resolve();
+    else signal.addEventListener('abort', resolve, { once: true });
+  });
+  let probe = probeAndStart();
+  try {
+    await stopped;
+  } finally {
+    preview?.events.off('frame', sharedFrame);
+    preview?.events.off('detach', detachShared);
+    clearInterval(watchdog);
+    clearTimeout(recoveryTimer);
+    clearTimeout(retryTimer);
+    removeStandalone();
+    await Promise.all([probe, retiringStandalone]);
   }
 }
 
