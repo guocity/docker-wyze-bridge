@@ -17,7 +17,15 @@ test('rejects ambiguous camera sources, duplicate IDs and overlapping ports', ()
   assert.throws(() => validateConfig({ cameras: [camera, camera] }), /unique/);
   assert.throws(() => validateConfig({ cameras: [camera], hapPort: 18554 }), /overlaps/);
   assert.throws(() => validateConfig({ cameras: [{ ...camera, rtsp: 'exec:script' }] }), /valid RTSP URL/);
-  assert.throws(() => validateConfig({ cameras: [{ ...camera, warmLive: 'true' }] }), /warmLive must be true or false/);
+  assert.throws(() => validateConfig({ cameras: [{ ...camera, warmLive: 'true' }] }), /warmLive must be/);
+});
+
+test('keeps a snapshot and live-view keyframe available without requiring a second warm tier', () => {
+  for (const [warmLive, ids] of [[undefined, []], [false, []], ['high', [1]], [true, [1, 3]]]) {
+    const { cameras: [configured] } = validateConfig({ cameras: [{ ...camera, warmLive }] });
+    const tiers = tiersFor(configured.resolution, configured.warmLive);
+    assert.deepEqual(tiers.filter(tier => tier.keepRunning).map(tier => tier.id), ids);
+  }
 });
 
 test('uses discovered DTLS Wyze sources and supports native camera RTSP', () => {

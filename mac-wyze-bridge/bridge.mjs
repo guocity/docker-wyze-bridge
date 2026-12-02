@@ -62,8 +62,8 @@ export function validateConfig(input) {
 
     const resolution = camera.resolution ?? '1440p';
     if (!['1440p', '1080p'].includes(resolution)) throw new Error(`Invalid resolution for ${camera.id}`);
-    if (camera.warmLive !== undefined && typeof camera.warmLive !== 'boolean') {
-      throw new Error(`Camera ${camera.id}: warmLive must be true or false`);
+    if (camera.warmLive !== undefined && ![false, true, 'high'].includes(camera.warmLive)) {
+      throw new Error(`Camera ${camera.id}: warmLive must be true, false, or "high"`);
     }
     if (camera.transport !== undefined && (!camera.wyze || !['p2p', 'webrtc'].includes(camera.transport))) {
       throw new Error(`Camera ${camera.id}: transport can be p2p or webrtc for Wyze sources`);
@@ -219,12 +219,7 @@ function logVideo(video) {
 export function makeCamera({ camera, identity, source, ffmpeg, log }) {
   const identifier = uuid.generate(`mac-wyze-bridge:${identity.username}`);
   const sensor = uuid.generate(`${identifier}:main`);
-  const tiers = tiersFor(camera.resolution);
-  if (camera.warmLive) {
-    // HomeKit can use the buffered keyframe instead of waiting for FFmpeg to join the camera's next GOP.
-    tiers[0].keepRunning = true;
-    tiers.at(-1).keepRunning = true;
-  }
+  const tiers = tiersFor(camera.resolution, camera.warmLive);
   const preview = createSharedPreview();
   let sourceVideo;
   const controller = new CameraController({

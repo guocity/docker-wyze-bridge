@@ -31,14 +31,14 @@ export async function verifyVideoTools(ffmpeg, ffprobe, signal) {
   }));
 }
 
-export function tiersFor(resolution) {
+export function tiersFor(resolution, warmLive = false) {
   const high = resolution === '1440p';
   return [
     { id: 1, width: high ? 2560 : 1920, height: high ? 1440 : 1080, frameRate: 30,
-      bitrate: high ? 2800 : 1700, peakBitrate: high ? 3000 : 1800, quality: 2 },
+      bitrate: high ? 2800 : 1700, peakBitrate: high ? 3000 : 1800, quality: 2, keepRunning: Boolean(warmLive) },
     { id: 2, width: high ? 1920 : 1280, height: high ? 1080 : 720, frameRate: 30,
       bitrate: high ? 1700 : 768, peakBitrate: high ? 1800 : 800, quality: 3 },
-    { id: 3, width: 640, height: 360, frameRate: 15, bitrate: 180, peakBitrate: 190, quality: 4 },
+    { id: 3, width: 640, height: 360, frameRate: 15, bitrate: 180, peakBitrate: 190, quality: 4, keepRunning: warmLive === true },
   ];
 }
 
@@ -80,7 +80,8 @@ export function tierArguments(source, tier, audio, video, preview = false) {
   const tierFilter = video?.width === tier.width && video?.height === tier.height
     ? `fps=${tier.frameRate}` : `fps=${tier.frameRate},scale_vt=w=${tier.width}:h=${tier.height}`;
   return [
-    ...ffmpegFlags, ...videoToolbox, ...rtspInput(source, includeAudio && audio),
+    ...ffmpegFlags, ...videoToolbox, ...(!includeAudio && video ? ['-fpsprobesize', '0'] : []),
+    ...rtspInput(source, includeAudio && audio),
     ...(silence ? ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=mono'] : []),
     ...(preview ? [
       '-filter_complex', `[0:v:0]split[home][preview];[home]${tierFilter}[tier];[preview]${motionFilter}[motion]`,
@@ -386,7 +387,7 @@ export async function snapshot(ffmpeg, source, request, signal) {
   const height = Math.max(2, Math.floor(Math.min(1080, request.height) / 2) * 2);
   const child = spawn(ffmpeg, [
     ...ffmpegFlags, '-max_error_rate', '1', ...videoToolbox, '-skip_frame', 'nokey',
-    ...(request.keyframe ? ['-i', 'pipe:0'] : rtspInput(source, false)),
+    ...(request.keyframe ? ['-i', 'pipe:0'] : ['-fpsprobesize', '0', ...rtspInput(source, false)]),
     '-map', '0:v:0', '-frames:v', '1',
     '-vf', `scale_vt=w=${width}:h=${height},hwdownload,format=nv12,format=yuvj420p`,
     '-c:v', 'mjpeg', '-f', 'image2pipe', 'pipe:1',

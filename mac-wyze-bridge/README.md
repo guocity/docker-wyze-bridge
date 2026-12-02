@@ -56,7 +56,7 @@ A camera's requested `resolution` defaults to `1440p`. Use `1080p` if `check` re
 
 Video decoding, scaling, and HEVC encoding use macOS VideoToolbox. On Apple silicon, FFmpeg uses one input decoder thread and the Media Engine handles video encoding. Once the high tier delivers a steady motion preview, recording or live view and motion share one decoder. Releasing the high tier starts a standalone motion preview. A stalled or failed shared stream triggers a fresh check of source dimensions and audio before the camera returns to service. Motion analysis, Opus audio encoding, and JPEG snapshot encoding use the CPU.
 
-For cameras that are slow to open in Apple Home, set `"warmLive": true` on that camera. It keeps the high and low live tiers running continuously while streaming is allowed, which costs extra CPU and media-engine time even when nobody is watching. Leave it off for cameras that open reliably without it; this does not disable the recording prebuffer.
+For slow Apple Home tiles or live views on a stream-only camera, set `"warmLive": "high"`. While streaming is allowed, the high tier keeps a recent keyframe ready for snapshots and live view even when HomeKit recording is off. Motion shares that worker, so the steady-state cost is one FFmpeg process per camera, including the cost of encoding the high tier. The lower tiers start on demand. Set `"warmLive": true` to keep both the high and low tiers ready. The default `false` leaves live tiers on demand and lets HomeKit recording maintain its own prebuffer when enabled.
 
 ## Pair and record
 
