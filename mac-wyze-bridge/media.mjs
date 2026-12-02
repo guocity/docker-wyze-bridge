@@ -8,7 +8,8 @@ const videoToolbox = [
   '-hwaccel', 'videotoolbox', '-hwaccel_output_format', 'videotoolbox_vld',
   ...(process.arch === 'arm64' ? ['-threads:v', '1'] : []),
 ];
-const ffmpegFlags = ['-hide_banner', '-loglevel', 'error', '-nostdin'];
+const ffmpegFlags = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-filter_threads', '1', '-filter_complex_threads', '1'];
+const fastProbe = ['-fpsprobesize', '0', '-analyzeduration', '1500000'];
 const previewWidth = 160;
 const previewHeight = 90;
 const previewSize = previewWidth * previewHeight;
@@ -31,40 +32,52 @@ export async function verifyVideoTools(ffmpeg, ffprobe, signal) {
   }));
 }
 
-export function tiersFor(resolution, warmLive = false) {
+export function tiersFor(resolution, warmLive = false, frameRate = 30) {
   const high = resolution === '1440p';
   return [
-    { id: 1, width: high ? 2560 : 1920, height: high ? 1440 : 1080, frameRate: 30,
+    { id: 1, width: high ? 2560 : 1920, height: high ? 1440 : 1080, frameRate,
       bitrate: high ? 2800 : 1700, peakBitrate: high ? 3000 : 1800, quality: 2, keepRunning: Boolean(warmLive) },
-    { id: 2, width: high ? 1920 : 1280, height: high ? 1080 : 720, frameRate: 30,
+    { id: 2, width: high ? 1920 : 1280, height: high ? 1080 : 720, frameRate,
       bitrate: high ? 1700 : 768, peakBitrate: high ? 1800 : 800, quality: 3 },
     { id: 3, width: 640, height: 360, frameRate: 15, bitrate: 180, peakBitrate: 190, quality: 4, keepRunning: warmLive === true },
   ];
 }
 
-const rtspInput = (source, audio = true) => [
+const rtspInput = (source, audio = true, fast = true) => [
+  ...(fast ? fastProbe : []), '-fflags', '+discardcorrupt',
   '-rtsp_transport', 'tcp', '-timeout', '12000000',
   '-allowed_media_types', audio ? 'video+audio' : 'video', '-i', source,
 ];
 
 export async function probeVideo(ffprobe, source, tier, signal, onRetry) {
-  const args = [
-    '-v', 'error', ...rtspInput(source),
-    '-show_entries', 'stream=codec_type,codec_name,width,height,avg_frame_rate', '-of', 'json',
-  ];
   const options = { timeout: 16_000, signal };
-  const { stdout } = await exec(ffprobe, args, options).catch(async (error) => {
+  async function readStreams(fast) {
+    const { stdout } = await exec(ffprobe, [
+      '-v', 'error', ...rtspInput(source, true, fast),
+      '-show_entries', 'stream=codec_type,codec_name,width,height,avg_frame_rate', '-of', 'json',
+    ], options);
+    const streams = JSON.parse(stdout).streams ?? [];
+    return { fast, streams, video: streams.find(stream => stream.codec_type === 'video') };
+  }
+
+  let result;
+  try {
+    result = await readStreams(true);
+  } catch (error) {
     if (!onRetry || signal?.aborted || !(Number.isInteger(error.code) || error.killed)) throw error;
     onRetry();
     await sleep(1000, undefined, { signal });
-    return exec(ffprobe, args, options);
-  });
-
-  const streams = JSON.parse(stdout).streams ?? [];
-  const video = streams.find(stream => stream.codec_type === 'video');
+    result = await readStreams(false);
+  }
+  if (result.fast && !(result.video?.width >= tier.width && result.video.height >= tier.height)) {
+    onRetry?.();
+    result = await readStreams(false);
+  }
+  const { streams, video } = result;
   if (!video || !['h264', 'hevc'].includes(video.codec_name)) {
     throw new Error('The source must deliver H.264 or HEVC video');
   }
+  if (!(video.width > 0 && video.height > 0)) throw new Error('Waiting for a camera keyframe with valid dimensions');
   if (video.width < tier.width || video.height < tier.height ||
       Math.abs(video.width / video.height - 16 / 9) > 0.03) {
     throw new Error(`Source delivers ${video.width}×${video.height}. The selected tier requires at least ${tier.width}×${tier.height} (16:9).`);
@@ -74,25 +87,26 @@ export async function probeVideo(ffprobe, source, tier, signal, onRetry) {
     fps: seconds ? frames / seconds : 0, audio: streams.some(stream => stream.codec_type === 'audio') };
 }
 
-export function tierArguments(source, tier, audio, video, preview = false) {
+export function tierArguments(source, tier, audio, video, preview = false, fast = true) {
   const includeAudio = Boolean(tier.sound);
   const silence = includeAudio && !audio;
   const tierFilter = video?.width === tier.width && video?.height === tier.height
     ? `fps=${tier.frameRate}` : `fps=${tier.frameRate},scale_vt=w=${tier.width}:h=${tier.height}`;
   return [
-    ...ffmpegFlags, ...videoToolbox, ...(!includeAudio && video ? ['-fpsprobesize', '0'] : []),
-    ...rtspInput(source, includeAudio && audio),
+    ...ffmpegFlags, ...videoToolbox,
+    ...rtspInput(source, includeAudio && audio, fast),
     ...(silence ? ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=mono'] : []),
     ...(preview ? [
       '-filter_complex', `[0:v:0]split[home][preview];[home]${tierFilter}[tier];[preview]${motionFilter}[motion]`,
       '-map', '[tier]',
     ] : ['-map', '0:v:0', '-vf', tierFilter]),
     '-c:v', 'hevc_videotoolbox', '-allow_sw', '0', '-realtime', '1', '-bf', '0',
-    '-tag:v', 'hvc1', '-g', String(tier.frameRate * 2),
+    '-tag:v', 'hvc1', '-g', String(tier.frameRate),
     '-b:v', `${tier.bitrate}k`, '-maxrate', `${tier.peakBitrate}k`, '-bufsize', `${tier.peakBitrate}k`,
     ...(includeAudio ? [
       '-map', silence ? '1:a:0' : '0:a:0', '-c:a', 'libopus', '-ar', '48000', '-ac', '1',
-      '-b:a', '24k', '-frame_duration', '20', '-application', 'voip', ...(silence ? ['-shortest'] : []),
+      '-b:a', '24k', '-frame_duration', '20', '-application', 'voip', '-compression_level', '3',
+      ...(silence ? ['-shortest'] : []),
     ] : []),
     '-write_prft', 'wallclock', '-movflags', '+empty_moov+default_base_moof',
     '-frag_duration', '100000', '-flush_packets', '1', '-f', 'mp4', 'pipe:1',
@@ -137,26 +151,56 @@ function readMotionFrames(stream, onFrame) {
   });
 }
 
-export function streamTier(ffmpeg, source, tierStream, video, log, preview) {
+export function streamTier(ffmpeg, source, tierStream, sourceVideo, log, preview) {
   const tier = tierStream.tier;
-  const process = spawnVideo(ffmpeg, tierArguments(source, tier, video?.audio, video, Boolean(preview)), Boolean(preview));
-  const detachPreview = preview?.attach(process.preview);
   let released = false;
-  log(`Started ${tier.width}×${tier.height} at ${tier.frameRate} fps for ${tierStream.reason}`);
-  tierStream.defer(() => {
+  let worker;
+  let detachPreview;
+  let retryTimer;
+  let retries = 0;
+  let readySince;
+  tierStream.defer(async () => {
     released = true;
+    clearTimeout(retryTimer);
     detachPreview?.();
-    process.stop();
+    worker?.stop();
+    await worker?.closed;
   });
-  process.stdout.on('data', chunk => tierStream.write(chunk));
-  void process.closed.then(result => {
-    detachPreview?.(true);
-    if (!released) {
+
+  function start() {
+    if (released) return;
+    const video = sourceVideo();
+    const child = spawnVideo(ffmpeg, tierArguments(source, tier, video?.audio, video, Boolean(preview), retries === 0), Boolean(preview));
+    worker = child;
+    readySince = undefined;
+    const detach = preview?.attach(child.preview, () => child.stop());
+    detachPreview = detach;
+    log(`Started ${tier.width}×${tier.height} at ${tier.frameRate} fps for ${tierStream.reason}`);
+    child.stdout.on('data', chunk => {
+      if (released) return;
+      readySince ??= Date.now();
+      tierStream.write(chunk);
+    });
+    void child.closed.then(result => {
+      if (released) return;
+      worker = undefined;
+      detachPreview = undefined;
+      detach?.(true);
       const message = result.error?.message || result.details || `FFmpeg ended (${result.code ?? result.killedBy})`;
       log(`Tier ${tier.id} stopped: ${message}`);
-      tierStream.fail('FFmpeg stopped delivering video');
-    }
-  });
+      if (readySince !== undefined && Date.now() - readySince >= 10_000) retries = 0;
+      if (result.error || retries >= 2) {
+        tierStream.fail('FFmpeg stopped delivering video');
+        return;
+      }
+      // Keep HomeKit's demand alive; discard the old worker's partial MP4 fragment.
+      tierStream.discontinuity();
+      retries++;
+      retryTimer = setTimeout(start, 500 * retries);
+    });
+  }
+
+  start();
 }
 
 export function createMotionDetector({ threshold = 0.04, holdMs = 12_000 } = {}) {
@@ -182,8 +226,8 @@ export function createSharedPreview() {
   const events = new EventEmitter();
   return {
     events,
-    attach(pipe) {
-      const feed = {};
+    attach(pipe, restart) {
+      const feed = { restart };
       let active = true;
       readMotionFrames(pipe, frame => {
         if (active) events.emit('frame', feed, frame);
@@ -204,6 +248,8 @@ export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, s
   let retryTimer;
   let standalone;
   let standaloneStarted = 0;
+  let standaloneFrame = 0;
+  let fastStandalone = true;
   let retiringStandalone;
   let sharedFeed;
   let candidate;
@@ -284,6 +330,7 @@ export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, s
     sharedFeed = undefined;
     if (failed) {
       recovering();
+      feed.restart?.();
       probeAndStart();
     } else {
       startStandalone();
@@ -293,23 +340,26 @@ export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, s
   function startStandalone() {
     if (signal.aborted || !video || standalone || retiringStandalone || sharedFeed) return;
     const process = spawnVideo(ffmpeg, [
-      ...ffmpegFlags, ...videoToolbox, ...rtspInput(source, false),
+      ...ffmpegFlags, ...videoToolbox, ...rtspInput(source, false, fastStandalone),
       '-map', '0:v:0', '-vf', motionFilter, ...motionOutput, 'pipe:1',
     ]);
     standalone = process;
     standaloneStarted = Date.now();
+    standaloneFrame = 0;
     readMotionFrames(process.stdout, frame => {
       if (signal.aborted || !video || standalone !== process) return;
+      standaloneFrame = Date.now();
       onFrame(frame);
     });
     void process.closed.then(result => {
       if (standalone !== process) return;
       standalone = undefined;
       if (signal.aborted) return;
+      fastStandalone = Boolean(standaloneFrame);
       video = undefined;
       candidate = undefined;
       recoverFrom(result.error?.message || result.details || 'Video feed stopped sending frames');
-      scheduleRetry();
+      scheduleRetry(available ? 750 : 3000);
     });
   }
 
@@ -347,22 +397,23 @@ export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, s
     }).finally(() => { probe = undefined; });
   }
 
-  function scheduleRetry() {
+  function scheduleRetry(delay = 3000) {
     clearTimeout(retryTimer);
-    retryTimer = setTimeout(probeAndStart, 3000);
+    retryTimer = setTimeout(probeAndStart, delay);
   }
 
   preview?.events.on('frame', sharedFrame);
   preview?.events.on('detach', detachShared);
   const watchdog = setInterval(() => {
-    const gap = Date.now() - lastFrame;
+    const now = Date.now();
     // Give HomeKit a chance to hold running tiers before its 10-second silence limit.
-    if (gap > 3000) {
-      if (standalone && lastFrame >= standaloneStarted && available && !recoveryTimer) probeAndStart();
+    if (now - lastFrame > 4500) {
       recovering();
       if (sharedFeed) detachShared(sharedFeed, true);
     }
-    if (standalone && Date.now() - Math.max(lastFrame, standaloneStarted) > 15_000) standalone.stop();
+    if (standalone && (standaloneFrame ? now - standaloneFrame > 4500 : now - standaloneStarted > 12_000)) {
+      standalone.stop();
+    }
   }, 1000);
   const stopped = new Promise(resolve => {
     if (signal.aborted) resolve();
@@ -382,18 +433,83 @@ export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, s
   }
 }
 
+const snapshotDimensions = ({ width, height }) => [
+  Math.max(2, Math.floor(Math.min(1920, width) / 2) * 2),
+  Math.max(2, Math.floor(Math.min(1080, height) / 2) * 2),
+];
+
 export async function snapshot(ffmpeg, source, request, signal) {
-  const width = Math.max(2, Math.floor(Math.min(1920, request.width) / 2) * 2);
-  const height = Math.max(2, Math.floor(Math.min(1080, request.height) / 2) * 2);
+  const deadline = Date.now() + 7500;
+  const dimensions = snapshotDimensions(request);
+  if (request.keyframe && (request.keyframe.age ?? 0) < 3000) {
+    try {
+      return await captureSnapshot(ffmpeg, ['-i', 'pipe:0'], request.keyframe.movie, dimensions, signal, 1800);
+    } catch {
+      signal?.throwIfAborted();
+    }
+  }
+  try {
+    return await captureSnapshot(ffmpeg, rtspInput(source, false), undefined, dimensions, signal, 3800);
+  } catch {
+    signal?.throwIfAborted();
+    return captureSnapshot(ffmpeg, rtspInput(source, false, false), undefined, dimensions, signal,
+      Math.max(1, deadline - Date.now()));
+  }
+}
+
+export function createSnapshotSource(capture) {
+  const pending = new Map();
+  let cached;
+  return {
+    async get(request, signal) {
+      signal.throwIfAborted();
+      const size = snapshotDimensions(request).join('x');
+      if (cached?.size === size && Date.now() - cached.at < 1000) return cached.image;
+      let job = pending.get(size);
+      if (!job) {
+        const abort = new AbortController();
+        job = { abort, consumers: 0 };
+        pending.set(size, job);
+        job.result = Promise.resolve().then(() => capture(request, abort.signal)).then(image => {
+          if (!abort.signal.aborted) cached = { size, at: Date.now(), image };
+          return image;
+        }).finally(() => {
+          if (pending.get(size) === job) pending.delete(size);
+        });
+      }
+      job.consumers++;
+      let abandon;
+      try {
+        return await Promise.race([job.result, new Promise((_, reject) => {
+          abandon = () => reject(signal.reason);
+          signal.addEventListener('abort', abandon, { once: true });
+        })]);
+      } finally {
+        signal.removeEventListener('abort', abandon);
+        if (--job.consumers === 0 && pending.get(size) === job) {
+          pending.delete(size);
+          job.abort.abort();
+        }
+      }
+    },
+    reset() {
+      cached = undefined;
+      for (const { abort } of pending.values()) abort.abort();
+      pending.clear();
+    },
+  };
+}
+
+async function captureSnapshot(ffmpeg, input, movie, [width, height], signal, timeout) {
+  signal?.throwIfAborted();
   const child = spawn(ffmpeg, [
-    ...ffmpegFlags, '-max_error_rate', '1', ...videoToolbox, '-skip_frame', 'nokey',
-    ...(request.keyframe ? ['-i', 'pipe:0'] : ['-fpsprobesize', '0', ...rtspInput(source, false)]),
+    ...ffmpegFlags, '-max_error_rate', '1', ...videoToolbox, '-skip_frame', 'nokey', ...input,
     '-map', '0:v:0', '-frames:v', '1',
     '-vf', `scale_vt=w=${width}:h=${height},hwdownload,format=nv12,format=yuvj420p`,
-    '-c:v', 'mjpeg', '-f', 'image2pipe', 'pipe:1',
-  ], { stdio: ['pipe', 'pipe', 'pipe'], signal, timeout: 8000, killSignal: 'SIGKILL' });
+    '-c:v', 'mjpeg', '-threads:v', '1', '-f', 'image2pipe', 'pipe:1',
+  ], { stdio: ['pipe', 'pipe', 'pipe'], signal, timeout, killSignal: 'SIGKILL' });
   child.stdin.on('error', () => {});
-  child.stdin.end(request.keyframe?.movie);
+  child.stdin.end(movie);
   const exited = new Promise((resolve, reject) => {
     child.once('error', reject);
     child.once('close', resolve);

@@ -7,7 +7,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Accessory, CameraController, CameraSensorIntent, Categories, Characteristic, HAPStorage, Service, uuid } from '@homebridge/hap-nodejs';
-import { createSharedPreview, probeVideo, snapshot, streamTier, tiersFor, verifyVideoTools, watchCamera } from './media.mjs';
+import { createSharedPreview, createSnapshotSource, probeVideo, snapshot, streamTier, tiersFor, verifyVideoTools, watchCamera } from './media.mjs';
 import { startRelay } from './relay.mjs';
 import { startWyzeSignaling } from './wyze-webrtc.mjs';
 
@@ -62,6 +62,9 @@ export function validateConfig(input) {
 
     const resolution = camera.resolution ?? '1440p';
     if (!['1440p', '1080p'].includes(resolution)) throw new Error(`Invalid resolution for ${camera.id}`);
+    if (camera.frameRate !== undefined && ![15, 20, 24, 25, 30].includes(camera.frameRate)) {
+      throw new Error(`Camera ${camera.id}: frameRate must be 15, 20, 24, 25, or 30`);
+    }
     if (camera.warmLive !== undefined && ![false, true, 'high'].includes(camera.warmLive)) {
       throw new Error(`Camera ${camera.id}: warmLive must be true, false, or "high"`);
     }
@@ -219,8 +222,9 @@ function logVideo(video) {
 export function makeCamera({ camera, identity, source, ffmpeg, log }) {
   const identifier = uuid.generate(`mac-wyze-bridge:${identity.username}`);
   const sensor = uuid.generate(`${identifier}:main`);
-  const tiers = tiersFor(camera.resolution, camera.warmLive);
+  const tiers = tiersFor(camera.resolution, camera.warmLive, camera.frameRate);
   const preview = createSharedPreview();
+  const snapshots = createSnapshotSource((request, signal) => snapshot(ffmpeg, source, request, signal));
   let sourceVideo;
   const controller = new CameraController({
     sensors: { motion: true },
@@ -232,13 +236,14 @@ export function makeCamera({ camera, identity, source, ffmpeg, log }) {
         audio: { bitrate: 24, channels: 1, packetTime: 20, source: 'shared' },
         tiers,
       }],
-      streaming: { delegate: { tierDemandStarted: stream => streamTier(ffmpeg, source, stream, sourceVideo, log,
+      streaming: { delegate: { tierDemandStarted: stream => streamTier(ffmpeg, source, stream, () => sourceVideo, log,
         stream.tier.id === tiers[0].id ? preview : undefined) } },
-      snapshot: (request, signal) => snapshot(ffmpeg, source, request, signal),
+      snapshot: (request, signal) => snapshots.get(request, signal),
       recording: { tierId: 1, mode: 'prebuffered', prebuffer: 5000 },
     },
   });
   controller.updateSourceState('away');
+  controller.on('operating-mode-change', () => { if (!controller.streamingAllowed) snapshots.reset(); });
   controller.on('live-view-started', () => log('HomeKit live view started'));
   controller.on('live-view-ended', () => log('HomeKit live view ended'));
   controller.on('recording-started', () => log('HomeKit recording started'));
@@ -267,6 +272,7 @@ export function makeCamera({ camera, identity, source, ffmpeg, log }) {
       controller.updateSourceState('recovering');
     },
     offline() {
+      snapshots.reset();
       controller.updateMotionDetected(false);
       controller.updateSourceState('away');
     },

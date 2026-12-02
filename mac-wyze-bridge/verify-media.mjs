@@ -65,7 +65,7 @@ try {
   const config = join(dir, 'config.json');
   await writeFile(config, JSON.stringify({
     bind, hapPort, rtspPort: bridgePort, stateDir: dir, go2rtc,
-    cameras: [{ id: 'synthetic', name: 'Synthetic test camera', rtsp: source, motionThreshold: 0.002, warmLive: true }],
+    cameras: [{ id: 'synthetic', name: 'Synthetic test camera', rtsp: source, motionThreshold: 0.002, frameRate: 20, warmLive: 'high' }],
   }), { mode: 0o600 });
   bridge = spawn(process.execPath, [join(import.meta.dirname, 'bridge.mjs'), 'run', config], {
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -79,9 +79,8 @@ try {
     assert.equal(bridge.exitCode, null, bridgeLog);
     return bridgeLog.includes('Online:') && bridgeLog.includes('Motion detected') &&
       bridgeLog.includes('Motion preview now uses the high-tier decoder') &&
-      bridgeLog.includes('Started 2560×1440 at 30 fps for keepRunning') &&
-      bridgeLog.includes('Started 640×360 at 15 fps for keepRunning');
-  }, 'HomeKit startup, online status, synthetic motion and warm live tiers');
+      bridgeLog.includes('Started 2560×1440 at 20 fps for keepRunning');
+  }, 'HomeKit startup, online status, synthetic motion and the source-matched warm tier');
 
   const response = await fetch(`http://${bind}:${hapPort}/identify`, { method: 'POST', signal: timeout });
   assert.equal(response.status, 204);
@@ -89,7 +88,7 @@ try {
   console.log('HomeKit advertised, answered identify and reported motion from native video');
 
   const rtsp = `rtsp://127.0.0.1:${bridgePort}/synthetic`;
-  const tiers = tiersFor('1440p');
+  const tiers = tiersFor('1440p', 'high', 20);
   const video = await probeVideo('ffprobe', rtsp, tiers[0], timeout);
   assert.deepEqual([video.codec, video.width, video.height, video.audio], ['h264', 2560, 1440, true]);
 

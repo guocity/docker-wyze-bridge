@@ -7,7 +7,7 @@ import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Service } from '@homebridge/hap-nodejs';
 import { makeCamera, relaySources, validateConfig } from './bridge.mjs';
-import { createMotionDetector, createSharedPreview, probeVideo, tierArguments, tiersFor, watchCamera } from './media.mjs';
+import { createMotionDetector, createSharedPreview, createSnapshotSource, probeVideo, snapshot, streamTier, tierArguments, tiersFor, watchCamera } from './media.mjs';
 
 const rtsp = 'rtsp://127.0.0.1:8554/camera';
 const camera = { id: 'yard', name: 'Yard Camera', rtsp };
@@ -18,6 +18,7 @@ test('rejects ambiguous camera sources, duplicate IDs and overlapping ports', ()
   assert.throws(() => validateConfig({ cameras: [camera], hapPort: 18554 }), /overlaps/);
   assert.throws(() => validateConfig({ cameras: [{ ...camera, rtsp: 'exec:script' }] }), /valid RTSP URL/);
   assert.throws(() => validateConfig({ cameras: [{ ...camera, warmLive: 'true' }] }), /warmLive must be/);
+  assert.throws(() => validateConfig({ cameras: [{ ...camera, frameRate: 12 }] }), /frameRate must be/);
 });
 
 test('keeps a snapshot and live-view keyframe available without requiring a second warm tier', () => {
@@ -46,6 +47,7 @@ test('uses the required tiers, VideoToolbox and shared Opus audio', () => {
     [2560, 1440, 30], [1920, 1080, 30], [640, 360, 15],
   ]);
   assert.equal(tiersFor('1080p')[1].height, 720);
+  assert.deepEqual(tiersFor('1440p', 'high', 20).map(tier => tier.frameRate), [20, 20, 15]);
   const args = tierArguments(rtsp, { ...tiers[0], sound: true }, true);
   assert.ok(args.includes('videotoolbox_vld'));
   assert.ok(args.includes('hevc_videotoolbox'));
@@ -84,6 +86,83 @@ console.log(JSON.stringify({ streams: [{ codec_type: 'video', codec_name: 'h264'
   const video = await probeVideo(ffprobe, rtsp, tiersFor('1440p')[0], undefined, () => retries++);
   assert.equal(retries, 1);
   assert.deepEqual([video.width, video.height], [2560, 1440]);
+});
+
+test('waits for a full-resolution camera keyframe when the fast probe sees a substream', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'mac-wyze-probe-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const ffprobe = join(directory, 'ffprobe');
+  await writeFile(ffprobe, `#!/usr/bin/env node
+const fast = process.argv.includes('-analyzeduration');
+console.log(JSON.stringify({ streams: [{ codec_type: 'video', codec_name: 'h264',
+  width: fast ? 640 : 1920, height: fast ? 360 : 1080 }] }));
+`, { mode: 0o700 });
+  const video = await probeVideo(ffprobe, rtsp, tiersFor('1080p')[0]);
+  assert.deepEqual([video.width, video.height], [1920, 1080]);
+});
+
+test('restarts a failed video worker inside the same HomeKit demand', { timeout: 5000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'mac-wyze-tier-'));
+  const ffmpeg = join(directory, 'ffmpeg');
+  const marker = JSON.stringify(join(directory, 'started'));
+  await writeFile(ffmpeg, `#!/usr/bin/env node
+const { existsSync, writeFileSync } = require('node:fs');
+if (!existsSync(${marker})) {
+  writeFileSync(${marker}, '');
+  process.stdout.write('first', () => process.exit(1));
+} else {
+  process.stdout.write('replacement');
+  setInterval(() => {}, 1000);
+}
+`, { mode: 0o700 });
+  const events = [];
+  let release;
+  t.after(async () => { await release?.(); await rm(directory, { recursive: true, force: true }); });
+  await new Promise((resolve, reject) => {
+    t.signal.addEventListener('abort', () => reject(t.signal.reason), { once: true });
+    streamTier(ffmpeg, rtsp, {
+      tier: tiersFor('1080p')[0], reason: 'live', defer: fn => { release = fn; },
+      discontinuity: () => events.push('gap'), fail: reason => reject(new Error(reason)),
+      write(chunk) {
+        events.push(chunk.toString());
+        if (events.includes('replacement')) resolve();
+      },
+    }, () => ({ width: 1920, height: 1080, audio: true }), () => {});
+  });
+  assert.deepEqual(events, ['first', 'gap', 'replacement']);
+});
+
+test('falls back to camera RTSP if the HomeKit keyframe cannot be decoded', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'mac-wyze-snapshot-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const ffmpeg = join(directory, 'ffmpeg');
+  await writeFile(ffmpeg, `#!/usr/bin/env node
+if (process.argv.includes('pipe:0')) process.exit(1);
+process.stdout.write(Buffer.from([255, 216, 255, 217]));
+`, { mode: 0o700 });
+  const image = await snapshot(ffmpeg, rtsp, { width: 640, height: 360, keyframe: { movie: Buffer.alloc(16) } }, t.signal);
+  assert.deepEqual(image, Buffer.from([255, 216, 255, 217]));
+});
+
+test('shares concurrent snapshots without cancelling the remaining caller', async t => {
+  let captures = 0;
+  const source = createSnapshotSource(async (_request, signal) => {
+    captures++;
+    await sleep(10, undefined, { signal });
+    return Buffer.from('image');
+  });
+  const request = { width: 640, height: 360 };
+  const controller = new AbortController();
+  const abandoned = source.get(request, controller.signal);
+  const received = source.get(request, t.signal);
+  controller.abort();
+  await assert.rejects(abandoned, { name: 'AbortError' });
+  assert.equal((await received).toString(), 'image');
+  assert.equal((await source.get(request, t.signal)).toString(), 'image');
+  assert.equal(captures, 1);
+  source.reset();
+  await source.get(request, t.signal);
+  assert.equal(captures, 2);
 });
 
 test('keeps an online camera available through a transient preview failure', { timeout: 10_000 }, async (t) => {
@@ -216,7 +295,7 @@ setInterval(() => process.stdout.write(Buffer.alloc(160 * 90)), 100);
     steady();
     assert.equal(takeovers(), 1);
     await setVideo(2560, 1440, true);
-    t.mock.timers.tick(4100);
+    t.mock.timers.tick(5100);
     await waitFor(() => online.length === 2);
     assert.equal(online[1].audio, true);
     frame(0);
