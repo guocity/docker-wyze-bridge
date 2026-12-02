@@ -60,6 +60,10 @@ For cameras that are slow to open in Apple Home, set `"warmLive": true` on that 
 
 Open Apple Home, choose **Add Accessory → More Options**, and use the setup code printed in the terminal. Use an updated iPhone and Home hub for the modern camera protocol. Enable **Stream & Allow Recording** and trigger motion to verify a clip in Apple Home.
 
+If the setting falls back to **Stream**, retry while the camera is online and check `bridge.log` for that camera. `HomeKit recording setting on (write)` means the bridge received the recording toggle. The `HomeKit recording provisioning` messages show which setup writes arrived from the hub and whether the bridge accepted or refused them. A working live view does not verify recording setup. If no setup writes arrive, check the active Home hub and its connection to the Mac before removing or re-pairing the camera.
+
+A short interruption of an online video feed is treated as a reconnect so HomeKit can hold active views and recordings. If the feed does not return during the grace period, the bridge marks it offline and continues retrying.
+
 The RTSP relay binds to loopback on port 18554 by default. HomeKit listens on the selected interface, starting at port 51950 and adding one port per camera. The bridge uses local mDNS discovery and dynamic media ports. Press Ctrl-C to stop it.
 
 State lives in `~/Library/Application Support/Mac Wyze Bridge` by default. Keep this directory and each camera's `id` across restarts to preserve its pairing. The state includes setup codes, Wyze stream credentials, and HomeKit pairing keys. Set `stateDir` to an absolute path if running independent instances. Give each instance its own RTSP and HomeKit ports.

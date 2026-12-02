@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { Service } from '@homebridge/hap-nodejs';
 import { makeCamera, relaySources, validateConfig } from './bridge.mjs';
-import { createMotionDetector, probeVideo, tierArguments, tiersFor } from './media.mjs';
+import { createMotionDetector, probeVideo, tierArguments, tiersFor, watchCamera } from './media.mjs';
 
 const rtsp = 'rtsp://127.0.0.1:8554/camera';
 const camera = { id: 'yard', name: 'Yard Camera', rtsp };
@@ -62,6 +62,34 @@ console.log(JSON.stringify({ streams: [{ codec_type: 'video', codec_name: 'h264'
   const video = await probeVideo(ffprobe, rtsp, tiersFor('1440p')[0], undefined, () => retries++);
   assert.equal(retries, 1);
   assert.deepEqual([video.width, video.height], [2560, 1440]);
+});
+
+test('keeps an online camera available through a transient preview failure', { timeout: 10_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'mac-wyze-recovery-'));
+  const stopping = new AbortController();
+  t.after(async () => { stopping.abort(); await rm(directory, { recursive: true, force: true }); });
+  const ffprobe = join(directory, 'ffprobe');
+  const ffmpeg = join(directory, 'ffmpeg');
+  await writeFile(ffprobe, `#!/usr/bin/env node
+console.log(JSON.stringify({ streams: [{ codec_type: 'video', codec_name: 'h264', width: 2560, height: 1440 }] }));
+`, { mode: 0o700 });
+  await writeFile(ffmpeg, `#!/usr/bin/env node
+process.stdout.write(Buffer.alloc(160 * 90), () => process.exit(1));
+`, { mode: 0o700 });
+
+  const events = [];
+  await watchCamera({ ffmpeg, ffprobe, source: rtsp, highTier: tiersFor('1440p')[0], log: () => {},
+    signal: stopping.signal, state: {
+      online() {
+        events.push('online');
+        if (events.filter(event => event === 'online').length === 2) stopping.abort();
+      },
+      recovering: () => events.push('recovering'),
+      offline: () => events.push('offline'),
+      motion: () => {},
+    },
+  });
+  assert.deepEqual(events, ['online', 'recovering', 'online']);
 });
 
 test('ignores a single changed frame and holds motion across quiet frames', () => {

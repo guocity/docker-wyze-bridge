@@ -14,6 +14,7 @@ import { startWyzeSignaling } from './wyze-webrtc.mjs';
 const defaultState = join(homedir(), 'Library', 'Application Support', 'Mac Wyze Bridge');
 const localGo2rtc = fileURLToPath(new URL('./bin/go2rtc', import.meta.url));
 const recordingDiagnostics = channel('HAP-NodeJS:Camera:CMAFRecording');
+const provisioningWrites = new Set(['Camera Client CSR', 'Camera Client Certificate', 'Camera Key', 'Camera Recording Publishing Point']);
 const safe = (text) => String(text).replace(/(?:rtsps?|wyze):\/\/[^\s'"]+/gi, '[camera URL]').replace(/[\x00-\x09\x0B-\x1F\x7F]/g, ' ');
 const log = (message) => console.log(`${new Date().toISOString()} ${safe(message)}`);
 
@@ -264,6 +265,10 @@ export function makeCamera({ camera, identity, source, ffmpeg, log }) {
       log(`Online: ${logVideo(video)}`);
       controller.updateSourceState('available');
     },
+    recovering() {
+      log('Video interrupted; waiting for the stream to recover');
+      controller.updateSourceState('recovering');
+    },
     offline() {
       controller.updateMotionDetected(false);
       controller.updateSourceState('away');
@@ -308,9 +313,10 @@ async function run(config, stopping) {
   const recordingEvent = ({ accessoryUUID, characteristic, kind }) => {
     const cameraLog = cameraLogs.get(accessoryUUID);
     if (!cameraLog || typeof kind !== 'string') return;
-    if (kind === 'write-answered' && characteristic === 'Camera Client CSR') {
-      cameraLog('HomeKit recording certificate request answered');
-    } else if (kind.startsWith('write-refused') || ['nonce-refused', 'certificate-refused', 'point-refused', 'point-refused-no-server-ca'].includes(kind)) {
+    if (kind === 'write-answered' && provisioningWrites.has(characteristic)) {
+      cameraLog(`HomeKit recording provisioning accepted: ${characteristic}`);
+    } else if ((kind.startsWith('write-refused') && provisioningWrites.has(characteristic)) ||
+        ['nonce-refused', 'certificate-refused', 'point-refused', 'point-refused-no-server-ca'].includes(kind)) {
       cameraLog(`HomeKit recording provisioning refused (${kind}${characteristic ? `, ${characteristic}` : ''})`);
     }
   };

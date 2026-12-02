@@ -144,7 +144,32 @@ export function createMotionDetector({ threshold = 0.04, holdMs = 12_000 } = {})
 
 export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, state, log, signal }) {
   let lastFailure = '';
-  while (!signal.aborted) {
+  let available = false;
+  let recoveryTimer;
+  function recovering() {
+    if (!available || recoveryTimer) return;
+    state.recovering();
+    recoveryTimer = setTimeout(() => {
+      recoveryTimer = undefined;
+      available = false;
+      log('Offline: Video did not return during reconnect');
+      state.offline();
+    }, 25_000);
+  }
+  try {
+    await watch();
+  } finally {
+    clearTimeout(recoveryTimer);
+  }
+
+  async function watch() {
+    while (!signal.aborted) {
+      await attempt();
+      await sleep(3000, undefined, { signal }).catch(() => {});
+    }
+  }
+
+  async function attempt() {
     try {
       const video = await probeVideo(ffprobe, source, highTier, signal);
       signal.throwIfAborted();
@@ -160,7 +185,10 @@ export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, s
       let moving = false;
       let lastFrame = Date.now();
       const watchdog = setInterval(() => {
-        if (Date.now() - lastFrame > 15_000) process.stop();
+        const gap = Date.now() - lastFrame;
+        // Give HomeKit a chance to hold running tiers before its 10-second silence limit.
+        if (gap > 3000) recovering();
+        if (gap > 15_000) process.stop();
       }, 1000);
 
       signal.addEventListener('abort', process.stop, { once: true });
@@ -175,8 +203,10 @@ export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, s
 
           lastFrame = Date.now();
           filled = 0;
-          if (!online) {
-            online = true;
+          if (!online || recoveryTimer || !available) {
+            online = available = true;
+            clearTimeout(recoveryTimer);
+            recoveryTimer = undefined;
             lastFailure = '';
             state.online(video);
           }
@@ -191,18 +221,18 @@ export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, s
       const result = await process.closed;
       signal.removeEventListener('abort', process.stop);
       clearInterval(watchdog);
-      if (signal.aborted) break;
+      if (signal.aborted) return;
       throw new Error(result.error?.message || result.details || 'Video feed stopped sending frames');
     } catch (error) {
-      if (signal.aborted) break;
-      state.offline();
+      if (signal.aborted) return;
+      if (available) state.motion(false);
+      recovering();
       const message = error.stderr?.toString().trim() || error.message;
       if (message !== lastFailure) {
-        log(`Offline: ${message}`);
+        log(`${available ? 'Reconnecting' : 'Offline'}: ${message}`);
         lastFailure = message;
       }
     }
-    await sleep(3000, undefined, { signal }).catch(() => {});
   }
 }
 
