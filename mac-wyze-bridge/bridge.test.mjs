@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -106,7 +106,7 @@ process.stdout.write(Buffer.alloc(160 * 90), () => process.exit(1));
   assert.deepEqual(events, ['online', 'recovering', 'online']);
 });
 
-test('takes motion from the high tier only after a complete frame and restores standalone motion on release',
+test('takes motion from a steady high tier and restores standalone motion on release',
   { timeout: 8000 }, async (t) => {
     const directory = await mkdtemp(join(tmpdir(), 'mac-wyze-preview-'));
     const stopping = new AbortController();
@@ -150,6 +150,12 @@ setInterval(() => process.stdout.write(frame), 100);
       pipe.write(Buffer.alloc(160 * 90 - 1));
       assert.equal(logs.length, 0);
       pipe.write(Buffer.alloc(1));
+      pipe.write(Buffer.alloc(160 * 90 * 4));
+      assert.equal(logs.length, 0);
+      for (let i = 0; i < 3; i++) {
+        await sleep(260);
+        pipe.write(Buffer.alloc(160 * 90));
+      }
       await waitFor(() => logs.some(message => message.includes('high-tier decoder')));
       detach();
       await waitFor(() => events.includes(true));
@@ -160,6 +166,69 @@ setInterval(() => process.stdout.write(frame), 100);
       await task;
     }
   });
+
+test('revalidates a stalled or failed shared tier and keeps fallback through sporadic frames', { timeout: 15000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'mac-wyze-stall-'));
+  const stopping = new AbortController();
+  const ffprobe = join(directory, 'probe');
+  const ffmpeg = join(directory, 'decoder');
+  const metadata = join(directory, 'video.json');
+  const starts = join(directory, 'starts');
+  const setVideo = (width, height, audio) => writeFile(metadata, JSON.stringify({ streams: [
+    { codec_type: 'video', codec_name: 'h264', width, height }, ...(audio ? [{ codec_type: 'audio' }] : []),
+  ] }));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await setVideo(2560, 1440, false);
+  await writeFile(ffprobe, `#!/usr/bin/env node
+process.stdout.write(require('node:fs').readFileSync(${JSON.stringify(metadata)}));
+`, { mode: 0o700 });
+  await writeFile(ffmpeg, `#!/usr/bin/env node
+require('node:fs').appendFileSync(${JSON.stringify(starts)}, 'start\\n');
+setInterval(() => process.stdout.write(Buffer.alloc(160 * 90)), 100);
+`, { mode: 0o700 });
+  t.mock.timers.enable({ apis: ['Date'], now: 10000 });
+  const preview = createSharedPreview();
+  const pipe = new PassThrough();
+  const detach = preview.attach(pipe);
+  const online = [], logs = [];
+  const watcher = watchCamera({ ffmpeg, ffprobe, source: rtsp, highTier: tiersFor('1440p')[0], preview,
+    signal: stopping.signal, log: message => logs.push(message), state: {
+      online: video => online.push(video), recovering() {}, offline() {}, motion() {},
+    },
+  });
+  const waitFor = async predicate => {
+    for (let i = 0; i < 250 && !predicate(); i++) await sleep(20);
+    assert.ok(predicate());
+  };
+  const frame = delta => { t.mock.timers.tick(delta); pipe.write(Buffer.alloc(160 * 90)); };
+  const steady = () => { for (let i = 0; i < 4; i++) frame(250); };
+  const takeovers = () => logs.filter(message => message.includes('high-tier decoder')).length;
+  try {
+    await waitFor(() => online.length === 1);
+    steady();
+    assert.equal(takeovers(), 1);
+    await setVideo(2560, 1440, true);
+    t.mock.timers.tick(4100);
+    await waitFor(() => online.length === 2);
+    assert.equal(online[1].audio, true);
+    frame(0);
+    frame(2000);
+    frame(2000);
+    assert.equal(takeovers(), 1);
+    assert.equal(await readFile(starts, 'utf8'), 'start\nstart\n');
+    steady();
+    assert.equal(takeovers(), 2);
+    await setVideo(1280, 720, true);
+    detach(true);
+    await waitFor(() => logs.some(message => message.includes('1280×720')));
+    assert.equal(online.length, 2);
+    assert.equal(await readFile(starts, 'utf8'), 'start\nstart\n');
+  } finally {
+    stopping.abort();
+    pipe.destroy();
+    await watcher;
+  }
+});
 
 test('ignores a single changed frame and holds motion across quiet frames', () => {
   const motion = createMotionDetector({ threshold: 0.25, holdMs: 2000 });
