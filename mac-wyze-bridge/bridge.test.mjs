@@ -19,6 +19,10 @@ test('rejects ambiguous camera sources, duplicate IDs and overlapping ports', ()
   assert.throws(() => validateConfig({ cameras: [{ ...camera, rtsp: 'exec:script' }] }), /valid RTSP URL/);
   assert.throws(() => validateConfig({ cameras: [{ ...camera, warmLive: 'true' }] }), /warmLive must be/);
   assert.throws(() => validateConfig({ cameras: [{ ...camera, frameRate: 12 }] }), /frameRate must be/);
+  assert.throws(() => validateConfig({ cameras: [{ ...camera, motionPreviewSize: '320x180' }] }), /motionPreviewSize/);
+  const { cameras: [configured] } = validateConfig({ cameras: [{ ...camera, motionPreviewSize: '160x90' }] });
+  assert.equal(makeCamera({ camera: configured, identity: { username: '02:00:00:00:00:02' },
+    source: rtsp, ffmpeg: 'ffmpeg', log: () => {} }).preview.size, '160x90');
 });
 
 test('keeps a snapshot and live-view keyframe available without requiring a second warm tier', () => {
@@ -179,7 +183,7 @@ test('keeps an online camera available through a transient preview failure', { t
 console.log(JSON.stringify({ streams: [{ codec_type: 'video', codec_name: 'h264', width: 2560, height: 1440 }] }));
 `, { mode: 0o700 });
   await writeFile(ffmpeg, `#!/usr/bin/env node
-process.stdout.write(Buffer.alloc(160 * 90), () => process.exit(1));
+process.stdout.write(Buffer.alloc(80 * 45), () => process.exit(1));
 `, { mode: 0o700 });
 
   const events = [];
@@ -197,27 +201,25 @@ process.stdout.write(Buffer.alloc(160 * 90), () => process.exit(1));
   assert.deepEqual(events, ['online', 'recovering', 'online']);
 });
 
-test('takes motion from a steady high tier and restores standalone motion on release',
+test('reuses a steady low tier, gives high priority, then falls back without another decoder',
   { timeout: 8000 }, async (t) => {
     const directory = await mkdtemp(join(tmpdir(), 'mac-wyze-preview-'));
     const stopping = new AbortController();
     t.after(async () => { stopping.abort(); await rm(directory, { recursive: true, force: true }); });
     const ffprobe = join(directory, 'ffprobe');
     const ffmpeg = join(directory, 'ffmpeg');
-    const marker = JSON.stringify(join(directory, 'stopped'));
+    const marker = join(directory, 'stopped');
+    const starts = join(directory, 'starts');
     await writeFile(ffprobe, `#!/usr/bin/env node
 console.log(JSON.stringify({ streams: [{ codec_type: 'video', codec_name: 'h264', width: 2560, height: 1440 }] }));
 `, { mode: 0o700 });
     await writeFile(ffmpeg, `#!/usr/bin/env node
-const { existsSync, writeFileSync } = require('node:fs');
-const marker = ${marker};
-const frame = Buffer.alloc(160 * 90);
+const { appendFileSync, writeFileSync } = require('node:fs');
+const marker = ${JSON.stringify(marker)};
+const frame = Buffer.alloc(80 * 45);
 process.on('SIGTERM', () => { writeFileSync(marker, ''); process.exit(0); });
+appendFileSync(${JSON.stringify(starts)}, 'start\\n');
 process.stdout.write(frame);
-if (existsSync(marker)) {
-  process.stdout.write(Buffer.alloc(frame.length, 255));
-  process.stdout.write(frame);
-}
 setInterval(() => process.stdout.write(frame), 100);
 `, { mode: 0o700 });
 
@@ -225,35 +227,60 @@ setInterval(() => process.stdout.write(frame), 100);
     const logs = [];
     const preview = createSharedPreview();
     const pipe = new PassThrough();
-    const detach = preview.attach(pipe);
+    const high = new PassThrough();
+    const medium = new PassThrough();
+    const detach = preview.attach(pipe, 3);
+    const detachHigh = preview.attach(high, 1);
+    const detachMedium = preview.attach(medium, 2);
     const task = watchCamera({ ffmpeg, ffprobe, source: rtsp, highTier: tiersFor('1440p')[0], preview,
       log: message => logs.push(message), signal: stopping.signal, state: {
         online: () => events.push('online'), recovering: () => events.push('recovering'),
         offline: () => events.push('offline'), motion: detected => events.push(detected),
       },
     });
-    const waitFor = async (predicate) => {
-      for (let i = 0; i < 200 && !predicate(); i++) await sleep(20, undefined, { signal: t.signal });
-      assert.ok(predicate());
+    const waitFor = async predicate => {
+      for (let i = 0; i < 200; i++) {
+        if (await predicate()) return;
+        await sleep(20, undefined, { signal: t.signal });
+      }
+      assert.fail('Timed out waiting for preview handoff');
     };
     try {
       await waitFor(() => events.includes('online'));
-      pipe.write(Buffer.alloc(160 * 90 - 1));
+      pipe.write(Buffer.alloc(80 * 45 - 1));
       assert.equal(logs.length, 0);
       pipe.write(Buffer.alloc(1));
-      pipe.write(Buffer.alloc(160 * 90 * 4));
+      pipe.write(Buffer.alloc(80 * 45 * 4));
       assert.equal(logs.length, 0);
       for (let i = 0; i < 3; i++) {
         await sleep(260);
-        pipe.write(Buffer.alloc(160 * 90));
+        pipe.write(Buffer.alloc(80 * 45));
       }
-      await waitFor(() => logs.some(message => message.includes('high-tier decoder')));
+      await waitFor(() => logs.some(message => message.includes('low-tier decoder')));
+      await waitFor(() => readFile(marker).then(() => true, () => false));
+      for (let i = 0; i < 4; i++) {
+        pipe.write(Buffer.alloc(80 * 45));
+        medium.write(Buffer.alloc(80 * 45));
+        high.write(Buffer.alloc(80 * 45, 255));
+        await sleep(250);
+      }
+      assert.deepEqual(logs.map(message => message.match(/(\w+)-tier decoder/)?.[1]), ['low', 'high']);
+      assert.deepEqual(events, ['online']);
+      high.write(Buffer.alloc(80 * 45));
+      high.write(Buffer.alloc(80 * 45, 255));
+      assert.deepEqual(events, ['online', true]);
+      detachHigh();
+      assert.match(logs.at(-1), /medium-tier decoder/);
+      medium.write(Buffer.alloc(80 * 45));
+      detachMedium();
+      assert.match(logs.at(-1), /low-tier decoder/);
+      assert.equal(await readFile(starts, 'utf8'), 'start\n');
       detach();
-      await waitFor(() => events.includes(true));
+      await waitFor(async () => (await readFile(starts, 'utf8')) === 'start\nstart\n');
       assert.deepEqual(events, ['online', true]);
     } finally {
       stopping.abort();
-      pipe.destroy();
+      for (const stream of [pipe, high, medium]) stream.destroy();
       await task;
     }
   });
@@ -275,12 +302,15 @@ process.stdout.write(require('node:fs').readFileSync(${JSON.stringify(metadata)}
 `, { mode: 0o700 });
   await writeFile(ffmpeg, `#!/usr/bin/env node
 require('node:fs').appendFileSync(${JSON.stringify(starts)}, 'start\\n');
-setInterval(() => process.stdout.write(Buffer.alloc(160 * 90)), 100);
+setInterval(() => process.stdout.write(Buffer.alloc(80 * 45)), 100);
 `, { mode: 0o700 });
   t.mock.timers.enable({ apis: ['Date'], now: 10000 });
   const preview = createSharedPreview();
+  const original = new PassThrough();
   const pipe = new PassThrough();
-  const detach = preview.attach(pipe);
+  let restarts = 0;
+  preview.attach(original, 1, () => restarts++);
+  const detach = preview.attach(pipe, 1);
   const online = [], logs = [];
   const watcher = watchCamera({ ffmpeg, ffprobe, source: rtsp, highTier: tiersFor('1440p')[0], preview,
     signal: stopping.signal, log: message => logs.push(message), state: {
@@ -291,17 +321,20 @@ setInterval(() => process.stdout.write(Buffer.alloc(160 * 90)), 100);
     for (let i = 0; i < 250 && !predicate(); i++) await sleep(20);
     assert.ok(predicate());
   };
-  const frame = delta => { t.mock.timers.tick(delta); pipe.write(Buffer.alloc(160 * 90)); };
-  const steady = () => { for (let i = 0; i < 4; i++) frame(250); };
+  const frame = (delta, stream = pipe) => { t.mock.timers.tick(delta); stream.write(Buffer.alloc(80 * 45)); };
+  const steady = stream => { for (let i = 0; i < 4; i++) frame(250, stream); };
   const takeovers = () => logs.filter(message => message.includes('high-tier decoder')).length;
   try {
     await waitFor(() => online.length === 1);
-    steady();
+    steady(original);
     assert.equal(takeovers(), 1);
     await setVideo(2560, 1440, true);
     t.mock.timers.tick(5100);
     await waitFor(() => online.length === 2);
     assert.equal(online[1].audio, true);
+    assert.equal(restarts, 1);
+    steady(original);
+    assert.equal(takeovers(), 1);
     frame(0);
     frame(2000);
     frame(2000);
@@ -316,6 +349,7 @@ setInterval(() => process.stdout.write(Buffer.alloc(160 * 90)), 100);
     assert.equal(await readFile(starts, 'utf8'), 'start\nstart\n');
   } finally {
     stopping.abort();
+    original.destroy();
     pipe.destroy();
     await watcher;
   }
@@ -330,6 +364,22 @@ test('ignores a single changed frame and holds motion across quiet frames', () =
   assert.equal(motion(black, 500), true);
   assert.equal(motion(black, 2499), true);
   assert.equal(motion(black, 2500), false);
+});
+
+test('reseeds on handoff without carrying a qualifying comparison or extending the hold', () => {
+  const motion = createMotionDetector();
+  const black = Buffer.alloc(3600);
+  const changed = Buffer.alloc(3600);
+  changed.fill(25, 0, 144);
+  assert.equal(motion(black, 0), false);
+  assert.equal(motion(changed, 250), false);
+  assert.equal(motion(black, 500, true), false);
+  assert.equal(motion(changed, 750), false);
+  assert.equal(motion(black, 1000), true);
+  assert.equal(motion(changed, 12_750, true), true);
+  assert.equal(motion(undefined, 12_999), true);
+  assert.equal(motion(undefined, 13_000), false);
+  assert.equal(motion(changed, 13_000), false);
 });
 
 test('advertises modern RTP, WebRTC, motion and CMAF provisioning', () => {

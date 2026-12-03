@@ -112,6 +112,7 @@ export async function startRelay({ executable, port, streams = {}, signal, log =
         const response = await relayRequest(socketPath, '/api', { signal });
         if (response.status === 200 && (!port || await portIsOpen(port))) {
           return {
+            pid: child.pid,
             discover: form => discover(socketPath, form, signal),
             stop,
           };

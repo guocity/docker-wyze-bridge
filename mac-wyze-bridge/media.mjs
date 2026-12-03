@@ -10,11 +10,14 @@ const videoToolbox = [
 ];
 const ffmpegFlags = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-filter_threads', '1', '-filter_complex_threads', '1'];
 const fastProbe = ['-fpsprobesize', '0', '-analyzeduration', '1500000'];
-const previewWidth = 160;
-const previewHeight = 90;
-const previewSize = previewWidth * previewHeight;
+const defaultPreviewSize = '80x45';
 const motionFps = 4;
-const motionFilter = `fps=${motionFps},scale_vt=w=${previewWidth}:h=${previewHeight},hwdownload,format=nv12,format=gray`;
+const motionPeriod = 1000 / motionFps;
+const motionDimensions = size => size.split('x').map(Number);
+const motionFilter = size => {
+  const [width, height] = motionDimensions(size);
+  return `fps=${motionFps},scale_vt=w=${width}:h=${height},hwdownload,format=nv12,format=gray`;
+};
 const motionOutput = ['-c:v', 'rawvideo', '-threads:v', '1', '-an', '-f', 'rawvideo'];
 
 export async function verifyVideoTools(ffmpeg, ffprobe, signal) {
@@ -88,7 +91,7 @@ export async function probeVideo(ffprobe, source, tier, signal, onRetry, fast = 
     fps: seconds ? frames / seconds : 0, audio: Boolean(audio), audioRate: Number(audio?.sample_rate) || undefined };
 }
 
-export function tierArguments(source, tier, audio, video, preview = false, fast = true) {
+export function tierArguments(source, tier, audio, video, preview = false, fast = true, previewSize = defaultPreviewSize) {
   const includeAudio = Boolean(tier.sound);
   const opusRate = [8000, 12000, 16000, 24000].includes(video?.audioRate) ? video.audioRate : 48000;
   const silence = includeAudio && !audio;
@@ -99,7 +102,7 @@ export function tierArguments(source, tier, audio, video, preview = false, fast 
     ...rtspInput(source, includeAudio && audio, fast),
     ...(silence ? ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=mono'] : []),
     ...(preview ? [
-      '-filter_complex', `[0:v:0]split[home][preview];[home]${tierFilter}[tier];[preview]${motionFilter}[motion]`,
+      '-filter_complex', `[0:v:0]split[home][preview];[home]${tierFilter}[tier];[preview]${motionFilter(previewSize)}[motion]`,
       '-map', '[tier]',
     ] : ['-map', '0:v:0', '-vf', tierFilter]),
     '-c:v', 'hevc_videotoolbox', '-allow_sw', '0', '-realtime', '1', '-bf', '0',
@@ -137,7 +140,16 @@ function spawnVideo(ffmpeg, args, preview = false) {
   return { stdout: child.stdout, preview: child.stdio[3], closed, stop };
 }
 
-function readMotionFrames(stream, onFrame) {
+export function motionArguments(source, previewSize = defaultPreviewSize, { fast = true, file = false } = {}) {
+  return [
+    ...ffmpegFlags, ...videoToolbox, ...(file ? ['-i', source] : rtspInput(source, false, fast)),
+    '-map', '0:v:0', '-vf', motionFilter(previewSize), ...motionOutput, 'pipe:1',
+  ];
+}
+
+export function readMotionFrames(stream, size, onFrame) {
+  const [width, height] = motionDimensions(size);
+  const previewSize = width * height;
   const frame = Buffer.alloc(previewSize);
   let filled = 0;
   stream.on('data', chunk => {
@@ -173,10 +185,11 @@ export function streamTier(ffmpeg, source, tierStream, sourceVideo, log, preview
   function start() {
     if (released) return;
     const video = sourceVideo();
-    const child = spawnVideo(ffmpeg, tierArguments(source, tier, video?.audio, video, Boolean(preview), retries === 0), Boolean(preview));
+    const child = spawnVideo(ffmpeg,
+      tierArguments(source, tier, video?.audio, video, Boolean(preview), retries === 0, preview?.size), Boolean(preview));
     worker = child;
     readySince = undefined;
-    const detach = preview?.attach(child.preview, () => child.stop());
+    const detach = preview?.attach(child.preview, tier.id, () => child.stop());
     detachPreview = detach;
     log(`Started ${tier.width}×${tier.height} at ${tier.frameRate} fps for ${tierStream.reason}`);
     child.stdout.on('data', chunk => {
@@ -211,9 +224,12 @@ export function createMotionDetector({ threshold = 0.04, holdMs = 12_000 } = {})
   let consecutive = 0;
   let until = 0;
 
-  return (frame, now) => {
-    let different = 0;
-    if (previous) {
+  return (frame, now, reseed = false) => {
+    if (!frame) return now < until;
+    if (reseed || previous?.length !== frame.length) {
+      consecutive = 0;
+    } else {
+      let different = 0;
       for (let i = 0; i < frame.length; i++) {
         if (Math.abs(frame[i] - previous[i]) >= 25) different++;
       }
@@ -226,14 +242,14 @@ export function createMotionDetector({ threshold = 0.04, holdMs = 12_000 } = {})
   };
 }
 
-export function createSharedPreview() {
+export function createSharedPreview(size = defaultPreviewSize) {
   const events = new EventEmitter();
   return {
-    events,
-    attach(pipe, restart) {
-      const feed = { restart };
+    events, size,
+    attach(pipe, tierId, restart) {
+      const feed = { tierId, restart };
       let active = true;
-      readMotionFrames(pipe, frame => {
+      readMotionFrames(pipe, size, frame => {
         if (active) events.emit('frame', feed, frame);
       });
       return (failed = false) => {
@@ -256,8 +272,11 @@ export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, s
   let fastStandalone = true;
   let probeFailures = 0;
   let retiringStandalone;
+  const previewSize = preview?.size ?? motion?.previewSize ?? defaultPreviewSize;
+  const feeds = new Map();
+  const stalledFeeds = new WeakSet();
   let sharedFeed;
-  let candidate;
+  let lastSource;
   let probe;
   let lastFrame = 0;
   let video;
@@ -279,8 +298,8 @@ export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, s
     }, 25_000);
   }
 
-  function onFrame(frame) {
-    lastFrame = Date.now();
+  function onFrame(source, frame, now) {
+    lastFrame = now;
     probeFailures = 0;
     if (!available || recoveryTimer) {
       available = true;
@@ -290,7 +309,8 @@ export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, s
       publishedVideo = video;
       state.online(video);
     }
-    const detected = detect(frame, lastFrame);
+    const detected = detect(frame, now, source !== lastSource);
+    lastSource = source;
     if (moving !== detected) {
       moving = detected;
       state.motion(moving);
@@ -309,34 +329,48 @@ export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, s
     });
   }
 
-  function sharedFrame(feed, frame) {
-    if (signal.aborted || !video) return;
-    if (sharedFeed !== feed) {
-      const now = Date.now();
-      const period = 1000 / motionFps;
-      if (candidate?.feed !== feed || now - candidate.last > 2 * period) {
-        candidate = { feed, first: now, last: now, frames: 0 };
-      }
-      candidate.last = now;
-      candidate.frames++;
-      // A delayed frame or a burst buffered in the pipe is not a recovered stream.
-      if (candidate.frames < motionFps || now - candidate.first < (motionFps - 1) * period) return;
-      candidate = undefined;
-      log('Motion preview now uses the high-tier decoder');
-      sharedFeed = feed;
-      clearTimeout(retryTimer);
-      removeStandalone();
+  function useShared(feed) {
+    const tier = ['high', 'medium', 'low'][feed.tierId - 1] ?? feed.tierId;
+    log(`Motion preview now uses the ${tier}-tier decoder`);
+    sharedFeed = feed;
+    clearTimeout(retryTimer);
+    removeStandalone();
+  }
+
+  function readyFeed(now) {
+    let next = sharedFeed;
+    for (const [feed, { steady, last }] of feeds) {
+      if (!steady || now - last > 2 * motionPeriod) continue;
+      if (feed.tierId === highTier.id) return feed;
+      if (!sharedFeed && (!next || feed.tierId < next.tierId)) next = feed;
     }
-    onFrame(frame);
+    return next;
+  }
+
+  function sharedFrame(feed, frame) {
+    if (signal.aborted || !video || stalledFeeds.has(feed)) return;
+    const now = Date.now();
+    const previous = feeds.get(feed);
+    const gap = now - previous?.last;
+    // Require per-worker cadence; a burst buffered in the pipe doesn't qualify.
+    const cadence = gap >= motionPeriod / 2 && gap <= 2 * motionPeriod
+      ? { first: previous.first, last: now, frames: previous.frames + 1, steady: previous.steady }
+      : { first: now, last: now, frames: 1, steady: false };
+    cadence.steady ||= cadence.frames >= motionFps && now - cadence.first >= (motionFps - 1) * motionPeriod * 0.85;
+    feeds.set(feed, cadence);
+    if (feed !== sharedFeed && readyFeed(now) === feed) useShared(feed);
+    if (feed === sharedFeed) onFrame(feed, frame, now);
   }
 
   function detachShared(feed, failed) {
-    if (candidate?.feed === feed) candidate = undefined;
+    feeds.delete(feed);
     if (sharedFeed !== feed) return;
     sharedFeed = undefined;
-    if (failed) {
+    const replacement = readyFeed(Date.now());
+    if (replacement) {
+      useShared(replacement);
+    } else if (failed) {
       recovering();
-      feed.restart?.();
       probeAndStart();
     } else {
       startStandalone();
@@ -345,34 +379,26 @@ export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, s
 
   function startStandalone() {
     if (signal.aborted || !video || standalone || retiringStandalone || sharedFeed) return;
-    const process = spawnVideo(ffmpeg, [
-      ...ffmpegFlags, ...videoToolbox, ...rtspInput(source, false, fastStandalone),
-      '-map', '0:v:0', '-vf', motionFilter, ...motionOutput, 'pipe:1',
-    ]);
+    const process = spawnVideo(ffmpeg, motionArguments(source, previewSize, { fast: fastStandalone }));
     standalone = process;
     standaloneStarted = Date.now();
     standaloneFrame = 0;
-    readMotionFrames(process.stdout, frame => {
+    readMotionFrames(process.stdout, previewSize, frame => {
       if (signal.aborted || !video || standalone !== process) return;
       standaloneFrame = Date.now();
-      onFrame(frame);
+      onFrame(process, frame, standaloneFrame);
     });
     void process.closed.then(result => {
       if (standalone !== process) return;
       standalone = undefined;
       if (signal.aborted) return;
       fastStandalone = Boolean(standaloneFrame);
-      video = undefined;
-      candidate = undefined;
       recoverFrom(result.error?.message || result.details || 'Video feed stopped sending frames');
       scheduleRetry(available ? 750 : 3000);
     });
   }
 
   function recoverFrom(message) {
-    if (moving) state.motion(false);
-    moving = false;
-    detect = createMotionDetector(motion);
     recovering();
     if (message !== lastFailure) {
       log(`${available ? 'Reconnecting' : 'Offline'}: ${message}`);
@@ -383,7 +409,7 @@ export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, s
   function probeAndStart() {
     if (signal.aborted || probe) return;
     video = undefined;
-    candidate = undefined;
+    feeds.clear();
     clearTimeout(retryTimer);
     probe = probeVideo(ffprobe, source, highTier, signal, undefined, probeFailures === 0).then(fresh => {
       if (signal.aborted) return;
@@ -415,10 +441,20 @@ export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, s
   preview?.events.on('detach', detachShared);
   const watchdog = setInterval(() => {
     const now = Date.now();
+    if (moving && !detect(undefined, now)) {
+      moving = false;
+      state.motion(false);
+    }
     // Give HomeKit a chance to hold running tiers before its 10-second silence limit.
-    if (now - lastFrame > 4500) {
-      recovering();
-      if (sharedFeed) detachShared(sharedFeed, true);
+    if (now - Math.max(lastFrame, feeds.get(sharedFeed)?.last ?? 0) > 4500) {
+      if (sharedFeed) {
+        const stalled = sharedFeed;
+        stalledFeeds.add(stalled);
+        stalled.restart?.();
+        detachShared(stalled, true);
+      } else {
+        recovering();
+      }
     }
     if (standalone && (standaloneFrame ? now - standaloneFrame > 4500 : now - standaloneStarted > 12_000)) {
       standalone.stop();

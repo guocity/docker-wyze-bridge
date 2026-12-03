@@ -75,7 +75,11 @@ export function validateConfig(input) {
     if (typeof threshold !== 'number' || !Number.isFinite(threshold) || threshold <= 0 || threshold > 1) {
       throw new Error(`Camera ${camera.id} motionThreshold must be greater than 0 and at most 1`);
     }
-    return { ...camera, resolution, motion: { threshold } };
+    const previewSize = camera.motionPreviewSize ?? '80x45';
+    if (!['80x45', '160x90'].includes(previewSize)) {
+      throw new Error(`Camera ${camera.id} motionPreviewSize must be "80x45" or "160x90"`);
+    }
+    return { ...camera, resolution, motion: { threshold, previewSize } };
   });
   return config;
 }
@@ -223,7 +227,7 @@ export function makeCamera({ camera, identity, source, ffmpeg, log }) {
   const identifier = uuid.generate(`mac-wyze-bridge:${identity.username}`);
   const sensor = uuid.generate(`${identifier}:main`);
   const tiers = tiersFor(camera.resolution, camera.warmLive, camera.frameRate);
-  const preview = createSharedPreview();
+  const preview = createSharedPreview(camera.motion?.previewSize);
   const snapshots = createSnapshotSource((request, signal) => snapshot(ffmpeg, source, request, signal));
   let sourceVideo;
   const controller = new CameraController({
@@ -236,8 +240,7 @@ export function makeCamera({ camera, identity, source, ffmpeg, log }) {
         audio: { bitrate: 24, channels: 1, packetTime: 20, source: 'shared' },
         tiers,
       }],
-      streaming: { delegate: { tierDemandStarted: stream => streamTier(ffmpeg, source, stream, () => sourceVideo, log,
-        stream.tier.id === tiers[0].id ? preview : undefined) } },
+      streaming: { delegate: { tierDemandStarted: stream => streamTier(ffmpeg, source, stream, () => sourceVideo, log, preview) } },
       snapshot: (request, signal) => snapshots.get(request, signal),
       recording: { tierId: 1, mode: 'prebuffered', prebuffer: 5000 },
     },

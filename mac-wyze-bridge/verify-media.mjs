@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -98,9 +98,11 @@ try {
 
   await Promise.all(tiers.map(async (tier) => {
     const file = join(dir, `tier-${tier.id}.mp4`);
-    const args = tierArguments(rtsp, { ...tier, sound: tier.id === 1 }, video.audio, video, tier.id === 1)
-      .flatMap(arg => arg === 'pipe:1' ? ['-t', '2', file] : arg === 'pipe:3' ? ['-t', '2', '-y', '/dev/null'] : [arg]);
+    const preview = join(dir, `preview-${tier.id}.raw`);
+    const args = tierArguments(rtsp, { ...tier, sound: tier.id === 1 }, video.audio, video, true)
+      .flatMap(arg => arg === 'pipe:1' ? ['-t', '2', file] : arg === 'pipe:3' ? ['-frames:v', '8', preview] : [arg]);
     await exec('ffmpeg', args, { timeout: 12000 });
+    assert.equal((await stat(preview)).size, 8 * 80 * 45);
     const { stdout } = await exec('ffprobe', ['-v', 'error', '-show_streams', '-of', 'json', file]);
     const tracks = JSON.parse(stdout).streams;
     const [picture] = tracks;
