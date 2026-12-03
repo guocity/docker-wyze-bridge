@@ -398,8 +398,10 @@ export async function watchCamera({ ffmpeg, ffprobe, source, highTier, motion, s
       startStandalone();
     }).catch(error => {
       if (signal.aborted) return;
-      recoverFrom(error.stderr?.toString().trim() || error.message);
-      const delay = Math.min(30_000, 3000 * 2 ** Math.min(probeFailures++, 4));
+      const details = error.stderr?.toString().trim() || error.message;
+      recoverFrom(details);
+      const maxDelay = /\b404\b/.test(details) ? 1_800_000 : 120_000;
+      const delay = Math.min(maxDelay, 3000 * 2 ** Math.min(probeFailures++, 10));
       scheduleRetry(delay);
     }).finally(() => { probe = undefined; });
   }
